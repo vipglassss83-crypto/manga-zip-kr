@@ -1,5 +1,6 @@
 package com.custom.mangazipkr
 
+import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -8,7 +9,10 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -33,9 +37,12 @@ import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.util.zip.ZipInputStream
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var selectBtn: Button
     private lateinit var fontSmallerBtn: Button
     private lateinit var fontLargerBtn: Button
+    private lateinit var exportZipBtn: Button
 
     private val uiScope = CoroutineScope(Dispatchers.Main + Job())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -78,12 +86,12 @@ class MainActivity : AppCompatActivity() {
     private val rawImageCache = mutableMapOf<Int, ByteArray>()
     private val translatedBlocksCache = mutableMapOf<Int, List<TranslatedBlock>>()
 
+    private var currentBookName: String = "comic_ko"
     private var currentBitmap: Bitmap? = null
     private var currentIndex = 0
     private var fontScale = 1.0f
     private var isBusy = false
 
-    // 화면 확대/이동/탭 제스처 상태
     private val imageMatrix = Matrix()
     private val matrixValues = FloatArray(9)
     private var zoomScale = 1.0f
@@ -130,22 +138,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         fontSmallerBtn = Button(this).apply {
-            text = "글씨 -"
+            text = "글씨-"
             setOnClickListener { changeFontScale(-0.15f) }
         }
 
         fontLargerBtn = Button(this).apply {
-            text = "글씨 +"
+            text = "글씨+"
             setOnClickListener { changeFontScale(+0.15f) }
+        }
+
+        exportZipBtn = Button(this).apply {
+            text = "ZIP저장"
+            setOnClickListener { exportTranslatedZip() }
         }
 
         topRow.addView(selectBtn)
         topRow.addView(langSpinner)
         topRow.addView(fontSmallerBtn)
         topRow.addView(fontLargerBtn)
+        topRow.addView(exportZipBtn)
 
         statusText = TextView(this).apply {
-            text = "좌·우 터치 이동 / 핀치 줌(더블탭 초기화) · 배율 ${String.format("%.2f", fontScale)}x"
+            text = "좌·우 이동 / 핀치 줌 · 글씨 ${String.format("%.2f", fontScale)}x"
             textSize = 13f
             setPadding(0, 8, 0, 8)
         }
@@ -168,6 +182,85 @@ class MainActivity : AppCompatActivity() {
         root.addView(pageImageView)
 
         setContentView(root)
+    }
+
+    private fun exportTranslatedZip() {
+        if (isBusy) return
+        if (pageFiles.isEmpty()) {
+            statusText.text = "먼저 ZIP을 선택해 번역된 페이지가 있어야 합니다."
+            return
+        }
+
+        isBusy = true
+        setControlsEnabled(false)
+        statusText.text = "다운로드 폴더에 ZIP 저장 중..."
+
+        uiScope.launch {
+            try {
+                val savedLocation = withContext(Dispatchers.IO) {
+                    val tempZip = File(cacheDir, "${currentBookName}_ko.zip")
+                    ZipOutputStream(FileOutputStream(tempZip)).use { zos ->
+                        val buf = ByteArray(8192)
+                        pageFiles.forEachIndexed { idx, imgFile ->
+                            if (!imgFile.exists()) return@forEachIndexed
+                            val entryName = String.format("%04d.jpg", idx + 1)
+                            zos.putNextEntry(ZipEntry(entryName))
+                            FileInputStream(imgFile).use { fis ->
+                                var len = fis.read(buf)
+                                while (len > 0) {
+                                    zos.write(buf, 0, len)
+                                    len = fis.read(buf)
+                                }
+                            }
+                            zos.closeEntry()
+                        }
+                    }
+                    writeZipToDownloads(tempZip, "${currentBookName}_ko.zip")
+                }
+                statusText.text = "저장 완료: $savedLocation"
+            } catch (e: Exception) {
+                statusText.text = "ZIP 저장 실패: ${e.message ?: "오류"}"
+            } finally {
+                isBusy = false
+                setControlsEnabled(true)
+            }
+        }
+    }
+
+    private fun writeZipToDownloads(sourceZip: File, fileName: String): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("다운로드 항목 생성 실패")
+
+            resolver.openOutputStream(itemUri)?.use { out ->
+                FileInputStream(sourceZip).use { input ->
+                    input.copyTo(out)
+                }
+            } ?: throw IllegalStateException("출력 스트림 열기 실패")
+
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(itemUri, values, null, null)
+            "Download/$fileName"
+        } else {
+            @Suppress("DEPRECATION")
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            downloadsDir.mkdirs()
+            val outFile = File(downloadsDir, fileName)
+            FileInputStream(sourceZip).use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            outFile.absolutePath
+        }
     }
 
     private fun setupGestures() {
@@ -291,6 +384,7 @@ class MainActivity : AppCompatActivity() {
         selectBtn.isEnabled = enabled
         fontSmallerBtn.isEnabled = enabled
         fontLargerBtn.isEnabled = enabled
+        exportZipBtn.isEnabled = enabled
         langSpinner.isEnabled = enabled
     }
 
@@ -308,7 +402,7 @@ class MainActivity : AppCompatActivity() {
         val rawBytes = rawImageCache[currentIndex]
         val blocks = translatedBlocksCache[currentIndex]
         if (rawBytes == null || blocks == null) {
-            statusText.text = "현재 페이지 원본 데이터가 없어 글씨를 다시 그릴 수 없습니다. (${String.format("%.2f", fontScale)}x)"
+            statusText.text = "원본 캐시가 없어 글씨를 다시 그릴 수 없습니다. (${String.format("%.2f", fontScale)}x)"
             return
         }
 
@@ -349,7 +443,8 @@ class MainActivity : AppCompatActivity() {
     private fun importAndTranslateBook(uri: Uri) {
         val langConfig = supportedLangs[langSpinner.selectedItemPosition]
         val bookName = resolveZipName(uri)
-        val bookDir = File(filesDir, "manga_library/${bookName}_${langConfig.code}").apply {
+        currentBookName = "${bookName}_${langConfig.code}"
+        val bookDir = File(filesDir, "manga_library/$currentBookName").apply {
             mkdirs()
         }
 
@@ -424,7 +519,7 @@ class MainActivity : AppCompatActivity() {
                 if (pageFiles.isEmpty()) {
                     statusText.text = "이미지 처리에 실패했습니다."
                 } else {
-                    statusText.text = "${langConfig.label} 자동 번역 및 내부 저장 완료 (${pageFiles.size}장)"
+                    statusText.text = "${langConfig.label} 완료 (${pageFiles.size}장) · 'ZIP저장'으로 내보내기 가능"
                     showPage(currentIndex)
                 }
             } catch (e: Exception) {
