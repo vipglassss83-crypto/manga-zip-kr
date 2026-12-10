@@ -82,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         LangConfig("자동 인식 (AUTO)", "auto", null),
         LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
         LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
+        LangConfig("스페인어 (ES)", "es", TranslateLanguage.SPANISH),
         LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE),
         LangConfig("중국어 (ZH)", "zh", TranslateLanguage.CHINESE)
     )
@@ -620,9 +621,13 @@ class MainActivity : AppCompatActivity() {
     private fun inferSourceLangByScript(text: String): String {
         val hasKana = text.any { it.code in 0x3040..0x30FF }
         val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
+        val hasSpanishChars = text.any { ch ->
+            ch in setOf('á', 'é', 'í', 'ó', 'ú', 'ü', 'ñ', '¿', '¡', 'Á', 'É', 'Í', 'Ó', 'Ú', 'Ü', 'Ñ')
+        }
         return when {
             hasKana -> TranslateLanguage.JAPANESE
             hasCjk -> TranslateLanguage.CHINESE
+            hasSpanishChars -> TranslateLanguage.SPANISH
             else -> TranslateLanguage.ENGLISH
         }
     }
