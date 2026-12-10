@@ -27,6 +27,8 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.languageid.LanguageIdentifier
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
@@ -70,7 +72,7 @@ class MainActivity : AppCompatActivity() {
     private data class LangConfig(
         val label: String,
         val code: String,
-        val mlkitLang: String
+        val mlkitLang: String?
     )
 
     private data class TranslatedBlock(
@@ -79,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val supportedLangs = listOf(
+        LangConfig("자동 인식 (AUTO)", "auto", null),
         LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
         LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
         LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE),
@@ -491,14 +494,26 @@ class MainActivity : AppCompatActivity() {
 
         isBusy = true
         setControlsEnabled(false)
-        statusText.text = "${langConfig.label} 번역 모델 준비 중..."
+        statusText.text = "${langConfig.label} 준비 중..."
 
         uiScope.launch {
-            var translator: Translator? = null
-            var recognizer: TextRecognizer? = null
+            val languageIdentifier = LanguageIdentification.getClient()
+            val translators = mutableMapOf<String, Translator>()
+            val recognizers = mutableListOf<TextRecognizer>()
             try {
-                translator = prepareTranslator(langConfig.mlkitLang)
-                recognizer = createRecognizer(langConfig.code)
+                val isAuto = langConfig.code == "auto"
+                val fixedMlkitLang = langConfig.mlkitLang ?: TranslateLanguage.JAPANESE
+
+                if (!isAuto) {
+                    val recognizer = createRecognizerForMlkitLang(fixedMlkitLang)
+                    recognizers.add(recognizer)
+                    translators[fixedMlkitLang] = prepareTranslator(fixedMlkitLang)
+                } else {
+                    // 자동 인식 모드에서는 일본어/중국어/라틴 OCR 인식기를 모두 준비
+                    recognizers.add(TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()))
+                    recognizers.add(TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()))
+                    recognizers.add(TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS))
+                }
 
                 statusText.text = "ZIP 압축 해제 중..."
                 val extracted = withContext(Dispatchers.IO) {
@@ -519,7 +534,20 @@ class MainActivity : AppCompatActivity() {
                     val renderedFile = withContext(Dispatchers.IO) {
                         val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
                         try {
-                            val blocks = recognizeAndTranslateBlocks(raw, recognizer, translator)
+                            val blocks = if (!isAuto) {
+                                recognizeAndTranslateWithSingleRecognizer(
+                                    source = raw,
+                                    recognizer = recognizers.first(),
+                                    translator = translators.getValue(fixedMlkitLang)
+                                )
+                            } else {
+                                recognizeAndTranslateAuto(
+                                    source = raw,
+                                    recognizers = recognizers,
+                                    languageIdentifier = languageIdentifier,
+                                    translators = translators
+                                )
+                            }
                             translatedBlocksCache[i] = blocks
                             val translatedBmp = renderTranslatedBitmap(raw, blocks, fontScale)
                             val outFile = File(bookDir, String.format("%04d_ko.jpg", i + 1))
@@ -550,12 +578,23 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 statusText.text = "번역 오류: ${e.message ?: "처리 실패"}"
             } finally {
-                recognizer?.close()
-                translator?.close()
+                recognizers.forEach { it.close() }
+                translators.values.forEach { it.close() }
+                languageIdentifier.close()
                 isBusy = false
                 setControlsEnabled(true)
             }
         }
+    }
+
+    private suspend fun getOrCreateTranslator(
+        mlkitLang: String,
+        translators: MutableMap<String, Translator>
+    ): Translator {
+        translators[mlkitLang]?.let { return it }
+        val created = prepareTranslator(mlkitLang)
+        translators[mlkitLang] = created
+        return created
     }
 
     private suspend fun prepareTranslator(sourceLang: String): Translator {
@@ -573,15 +612,52 @@ class MainActivity : AppCompatActivity() {
         return translator
     }
 
-    private fun createRecognizer(langCode: String): TextRecognizer {
-        return when (langCode) {
-            "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-            "zh" -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-            else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private fun createRecognizerForMlkitLang(mlkitLang: String): TextRecognizer {
+        return when (mlkitLang) {
+            TranslateLanguage.JAPANESE ->
+                TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+            TranslateLanguage.CHINESE ->
+                TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            else ->
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         }
     }
 
-    private suspend fun recognizeAndTranslateBlocks(
+    private suspend fun detectLanguageCode(
+        text: String,
+        languageIdentifier: LanguageIdentifier
+    ): String {
+        return try {
+            suspendCancellableCoroutine { cont ->
+                languageIdentifier.identifyLanguage(text)
+                    .addOnSuccessListener { langCode -> cont.resume(langCode) }
+                    .addOnFailureListener { _ -> cont.resume("und") }
+            }
+        } catch (_: Exception) {
+            "und"
+        }
+    }
+
+    private fun mapDetectedToMlkitLang(detected: String, fallbackText: String): String {
+        return when (detected) {
+            "ja" -> TranslateLanguage.JAPANESE
+            "zh", "zh-Hant" -> TranslateLanguage.CHINESE
+            "en" -> TranslateLanguage.ENGLISH
+            "pt" -> TranslateLanguage.PORTUGUESE
+            else -> {
+                // 감지가 애매할 때 문자 범위로 힌트 보완
+                if (fallbackText.any { it.code in 0x3040..0x30FF }) {
+                    TranslateLanguage.JAPANESE
+                } else if (fallbackText.any { it.code in 0x4E00..0x9FFF }) {
+                    TranslateLanguage.CHINESE
+                } else {
+                    TranslateLanguage.ENGLISH
+                }
+            }
+        }
+    }
+
+    private suspend fun recognizeAndTranslateWithSingleRecognizer(
         source: Bitmap,
         recognizer: TextRecognizer,
         translator: Translator
@@ -614,6 +690,69 @@ class MainActivity : AppCompatActivity() {
             blocks.add(TranslatedBlock(rect = Rect(rect), text = translatedText.trim()))
         }
         return blocks
+    }
+
+    private suspend fun recognizeAndTranslateAuto(
+        source: Bitmap,
+        recognizers: List<TextRecognizer>,
+        languageIdentifier: LanguageIdentifier,
+        translators: MutableMap<String, Translator>
+    ): List<TranslatedBlock> {
+        val inputImage = InputImage.fromBitmap(source, 0)
+        val allBlocks = mutableListOf<Pair<Rect, String>>()
+
+        for (recognizer in recognizers) {
+            val visionText = suspendCancellableCoroutine { cont ->
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { result -> cont.resume(result) }
+                    .addOnFailureListener { e -> cont.resumeWithException(e) }
+            }
+            for (block in visionText.textBlocks) {
+                val rawText = block.text.trim()
+                val rect = block.boundingBox
+                if (rawText.isNotEmpty() && rect != null && rect.width() > 0 && rect.height() > 0) {
+                    allBlocks.add(Rect(rect) to rawText)
+                }
+            }
+        }
+
+        // 겹치는 영역 중복 제거
+        val dedupedBlocks = mutableListOf<Pair<Rect, String>>()
+        for (candidate in allBlocks) {
+            val isDuplicate = dedupedBlocks.any { existing ->
+                val inter = Rect()
+                if (!inter.setIntersect(existing.first, candidate.first)) return@any false
+                val interArea = inter.width().toFloat() * inter.height().toFloat()
+                val minArea = minOf(
+                    existing.first.width().toFloat() * existing.first.height().toFloat(),
+                    candidate.first.width().toFloat() * candidate.first.height().toFloat()
+                ).coerceAtLeast(1f)
+                (interArea / minArea) > 0.6f
+            }
+            if (!isDuplicate) {
+                dedupedBlocks.add(candidate)
+            }
+        }
+
+        val resultBlocks = mutableListOf<TranslatedBlock>()
+        for ((rect, rawText) in dedupedBlocks) {
+            val detected = detectLanguageCode(rawText, languageIdentifier)
+            val targetSourceLang = mapDetectedToMlkitLang(detected, rawText)
+            val translator = getOrCreateTranslator(targetSourceLang, translators)
+
+            val translatedText = try {
+                suspendCancellableCoroutine<String> { cont ->
+                    translator.translate(rawText)
+                        .addOnSuccessListener { out -> cont.resume(out) }
+                        .addOnFailureListener { _ -> cont.resume(rawText) }
+                }
+            } catch (_: Exception) {
+                rawText
+            }
+
+            resultBlocks.add(TranslatedBlock(rect = rect, text = translatedText.trim()))
+        }
+        return resultBlocks
     }
 
     private fun renderTranslatedBitmap(
