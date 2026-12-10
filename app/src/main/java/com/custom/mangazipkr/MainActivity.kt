@@ -4,11 +4,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ImageView
@@ -47,6 +51,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageImageView: ImageView
     private lateinit var langSpinner: Spinner
     private lateinit var selectBtn: Button
+    private lateinit var fontSmallerBtn: Button
+    private lateinit var fontLargerBtn: Button
 
     private val uiScope = CoroutineScope(Dispatchers.Main + Job())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -57,6 +63,11 @@ class MainActivity : AppCompatActivity() {
         val mlkitLang: String
     )
 
+    private data class TranslatedBlock(
+        val rect: Rect,
+        val text: String
+    )
+
     private val supportedLangs = listOf(
         LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
         LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
@@ -64,9 +75,26 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val pageFiles = mutableListOf<File>()
+    private val rawImageCache = mutableMapOf<Int, ByteArray>()
+    private val translatedBlocksCache = mutableMapOf<Int, List<TranslatedBlock>>()
+
     private var currentBitmap: Bitmap? = null
     private var currentIndex = 0
+    private var fontScale = 1.0f
     private var isBusy = false
+
+    // 화면 확대/이동/탭 제스처 상태
+    private val imageMatrix = Matrix()
+    private val matrixValues = FloatArray(9)
+    private var zoomScale = 1.0f
+    private val minZoom = 1.0f
+    private val maxZoom = 4.0f
+    private var lastPanX = 0f
+    private var lastPanY = 0f
+    private var isPanning = false
+
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private lateinit var gestureDetector: GestureDetector
 
     private val pickZipLauncher =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -80,7 +108,7 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20, 20, 20, 20)
+            setPadding(16, 16, 16, 16)
         }
 
         val topRow = LinearLayout(this).apply {
@@ -89,7 +117,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         selectBtn = Button(this).apply {
-            text = "ZIP 선택"
+            text = "ZIP"
             setOnClickListener { pickZipLauncher.launch("application/zip") }
         }
 
@@ -97,46 +125,225 @@ class MainActivity : AppCompatActivity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                supportedLangs.map { it.label }
+                supportedLangs.map { it.code.uppercase() }
             )
         }
 
-        val prevBtn = Button(this).apply {
-            text = "이전"
-            setOnClickListener { showPage(currentIndex - 1) }
+        fontSmallerBtn = Button(this).apply {
+            text = "글씨 -"
+            setOnClickListener { changeFontScale(-0.15f) }
         }
 
-        val nextBtn = Button(this).apply {
-            text = "다음"
-            setOnClickListener { showPage(currentIndex + 1) }
+        fontLargerBtn = Button(this).apply {
+            text = "글씨 +"
+            setOnClickListener { changeFontScale(+0.15f) }
         }
 
         topRow.addView(selectBtn)
         topRow.addView(langSpinner)
-        topRow.addView(prevBtn)
-        topRow.addView(nextBtn)
+        topRow.addView(fontSmallerBtn)
+        topRow.addView(fontLargerBtn)
 
         statusText = TextView(this).apply {
-            text = "언어(JA/EN/PT)를 고르고 ZIP 파일을 선택하세요."
-            textSize = 14f
-            setPadding(0, 12, 0, 12)
+            text = "좌·우 터치 이동 / 핀치 줌(더블탭 초기화) · 배율 ${String.format("%.2f", fontScale)}x"
+            textSize = 13f
+            setPadding(0, 8, 0, 8)
         }
 
         pageImageView = ImageView(this).apply {
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
+            scaleType = ImageView.ScaleType.MATRIX
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
+            post { resetZoomAndFit() }
+            setOnTouchListener { _, event -> handleImageTouch(event) }
         }
+
+        setupGestures()
 
         root.addView(topRow)
         root.addView(statusText)
         root.addView(pageImageView)
 
         setContentView(root)
+    }
+
+    private fun setupGestures() {
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val factor = detector.scaleFactor
+                val targetZoom = (zoomScale * factor).coerceIn(minZoom, maxZoom)
+                val actualFactor = targetZoom / zoomScale
+                zoomScale = targetZoom
+                imageMatrix.postScale(actualFactor, actualFactor, detector.focusX, detector.focusY)
+                clampMatrixTranslation()
+                pageImageView.imageMatrix = imageMatrix
+                return true
+            }
+        })
+
+        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                resetZoomAndFit()
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (pageFiles.isEmpty()) return false
+                val width = pageImageView.width
+                if (width <= 0) return false
+                if (e.x < width * 0.35f) {
+                    showPage(currentIndex - 1)
+                } else if (e.x > width * 0.65f) {
+                    showPage(currentIndex + 1)
+                }
+                return true
+            }
+        })
+    }
+
+    private fun handleImageTouch(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        gestureDetector.onTouchEvent(event)
+
+        if (!scaleDetector.isInProgress) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastPanX = event.x
+                    lastPanY = event.y
+                    isPanning = zoomScale > 1.01f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (isPanning && event.pointerCount == 1) {
+                        val dx = event.x - lastPanX
+                        val dy = event.y - lastPanY
+                        lastPanX = event.x
+                        lastPanY = event.y
+                        imageMatrix.postTranslate(dx, dy)
+                        clampMatrixTranslation()
+                        pageImageView.imageMatrix = imageMatrix
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isPanning = false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun resetZoomAndFit() {
+        val drawable = pageImageView.drawable ?: return
+        val viewW = pageImageView.width.toFloat()
+        val viewH = pageImageView.height.toFloat()
+        val bmpW = drawable.intrinsicWidth.toFloat()
+        val bmpH = drawable.intrinsicHeight.toFloat()
+        if (viewW <= 0f || viewH <= 0f || bmpW <= 0f || bmpH <= 0f) return
+
+        val fitScale = minOf(viewW / bmpW, viewH / bmpH)
+        val dx = (viewW - bmpW * fitScale) * 0.5f
+        val dy = (viewH - bmpH * fitScale) * 0.5f
+
+        zoomScale = 1.0f
+        imageMatrix.reset()
+        imageMatrix.postScale(fitScale, fitScale)
+        imageMatrix.postTranslate(dx, dy)
+        pageImageView.imageMatrix = imageMatrix
+    }
+
+    private fun clampMatrixTranslation() {
+        val drawable = pageImageView.drawable ?: return
+        val viewW = pageImageView.width.toFloat()
+        val viewH = pageImageView.height.toFloat()
+        val bmpW = drawable.intrinsicWidth.toFloat()
+        val bmpH = drawable.intrinsicHeight.toFloat()
+        if (viewW <= 0f || viewH <= 0f || bmpW <= 0f || bmpH <= 0f) return
+
+        imageMatrix.getValues(matrixValues)
+        val scaleX = matrixValues[Matrix.MSCALE_X]
+        val scaleY = matrixValues[Matrix.MSCALE_Y]
+        var transX = matrixValues[Matrix.MTRANS_X]
+        var transY = matrixValues[Matrix.MTRANS_Y]
+
+        val scaledW = bmpW * scaleX
+        val scaledH = bmpH * scaleY
+
+        transX = if (scaledW <= viewW) {
+            (viewW - scaledW) * 0.5f
+        } else {
+            transX.coerceIn(viewW - scaledW, 0f)
+        }
+
+        transY = if (scaledH <= viewH) {
+            (viewH - scaledH) * 0.5f
+        } else {
+            transY.coerceIn(viewH - scaledH, 0f)
+        }
+
+        matrixValues[Matrix.MTRANS_X] = transX
+        matrixValues[Matrix.MTRANS_Y] = transY
+        imageMatrix.setValues(matrixValues)
+    }
+
+    private fun setControlsEnabled(enabled: Boolean) {
+        selectBtn.isEnabled = enabled
+        fontSmallerBtn.isEnabled = enabled
+        fontLargerBtn.isEnabled = enabled
+        langSpinner.isEnabled = enabled
+    }
+
+    private fun changeFontScale(delta: Float) {
+        if (isBusy) return
+        val nextScale = (fontScale + delta).coerceIn(0.6f, 2.2f)
+        if (nextScale == fontScale) return
+        fontScale = nextScale
+
+        if (pageFiles.isEmpty()) {
+            statusText.text = "현재 글씨 배율: ${String.format("%.2f", fontScale)}x"
+            return
+        }
+
+        val rawBytes = rawImageCache[currentIndex]
+        val blocks = translatedBlocksCache[currentIndex]
+        if (rawBytes == null || blocks == null) {
+            statusText.text = "현재 페이지 원본 데이터가 없어 글씨를 다시 그릴 수 없습니다. (${String.format("%.2f", fontScale)}x)"
+            return
+        }
+
+        isBusy = true
+        setControlsEnabled(false)
+        statusText.text = "글씨 크기(${String.format("%.2f", fontScale)}x) 적용 중..."
+
+        uiScope.launch {
+            try {
+                val outFile = withContext(Dispatchers.IO) {
+                    val raw = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                        ?: return@withContext null
+                    try {
+                        val rendered = renderTranslatedBitmap(raw, blocks, fontScale)
+                        val targetFile = pageFiles[currentIndex]
+                        FileOutputStream(targetFile).use { fos ->
+                            rendered.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+                        }
+                        if (rendered != raw) rendered.recycle()
+                        targetFile
+                    } finally {
+                        raw.recycle()
+                    }
+                }
+
+                if (outFile != null) {
+                    showPage(currentIndex, keepZoom = true)
+                } else {
+                    statusText.text = "글씨 크기 적용에 실패했습니다."
+                }
+            } finally {
+                isBusy = false
+                setControlsEnabled(true)
+            }
+        }
     }
 
     private fun importAndTranslateBook(uri: Uri) {
@@ -147,6 +354,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         pageFiles.clear()
+        rawImageCache.clear()
+        translatedBlocksCache.clear()
         currentIndex = 0
 
         val existing = bookDir.listFiles { f -> f.isFile && isImageFile(f.name) }
@@ -161,7 +370,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         isBusy = true
-        selectBtn.isEnabled = false
+        setControlsEnabled(false)
         statusText.text = "${langConfig.label} 번역 모델 준비 중..."
 
         uiScope.launch {
@@ -184,12 +393,15 @@ class MainActivity : AppCompatActivity() {
 
                 for (i in extracted.indices) {
                     val (_, bytes) = extracted[i]
+                    rawImageCache[i] = bytes
                     statusText.text = "${langConfig.label} OCR·번역 중 (${i + 1} / ${extracted.size})..."
 
                     val renderedFile = withContext(Dispatchers.IO) {
                         val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
                         try {
-                            val translatedBmp = translateBitmap(raw, recognizer, translator)
+                            val blocks = recognizeAndTranslateBlocks(raw, recognizer, translator)
+                            translatedBlocksCache[i] = blocks
+                            val translatedBmp = renderTranslatedBitmap(raw, blocks, fontScale)
                             val outFile = File(bookDir, String.format("%04d_ko.jpg", i + 1))
                             FileOutputStream(outFile).use { fos ->
                                 translatedBmp.compress(Bitmap.CompressFormat.JPEG, 88, fos)
@@ -221,7 +433,7 @@ class MainActivity : AppCompatActivity() {
                 recognizer?.close()
                 translator?.close()
                 isBusy = false
-                selectBtn.isEnabled = true
+                setControlsEnabled(true)
             }
         }
     }
@@ -244,15 +456,15 @@ class MainActivity : AppCompatActivity() {
     private fun createRecognizer(langCode: String): TextRecognizer {
         return when (langCode) {
             "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-            else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) // en, pt
+            else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         }
     }
 
-    private suspend fun translateBitmap(
+    private suspend fun recognizeAndTranslateBlocks(
         source: Bitmap,
         recognizer: TextRecognizer,
         translator: Translator
-    ): Bitmap {
+    ): List<TranslatedBlock> {
         val inputImage = InputImage.fromBitmap(source, 0)
         val visionText = suspendCancellableCoroutine { cont ->
             recognizer.process(inputImage)
@@ -260,22 +472,7 @@ class MainActivity : AppCompatActivity() {
                 .addOnFailureListener { e -> cont.resumeWithException(e) }
         }
 
-        val mutable = source.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(mutable)
-        val boxPaint = Paint().apply {
-            color = Color.argb(235, 255, 255, 255)
-            style = Paint.Style.FILL
-        }
-        val borderPaint = Paint().apply {
-            color = Color.argb(120, 40, 40, 40)
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-        }
-        val textPaint = Paint().apply {
-            color = Color.BLACK
-            isAntiAlias = true
-        }
-
+        val blocks = mutableListOf<TranslatedBlock>()
         for (block in visionText.textBlocks) {
             val rawText = block.text.trim()
             val rect: Rect? = block.boundingBox
@@ -293,30 +490,66 @@ class MainActivity : AppCompatActivity() {
                 rawText
             }
 
-            canvas.drawRect(rect, boxPaint)
-            canvas.drawRect(rect, borderPaint)
-            drawTextInRect(canvas, translatedText.trim(), rect, textPaint)
+            blocks.add(TranslatedBlock(rect = Rect(rect), text = translatedText.trim()))
+        }
+        return blocks
+    }
+
+    private fun renderTranslatedBitmap(
+        source: Bitmap,
+        blocks: List<TranslatedBlock>,
+        scale: Float
+    ): Bitmap {
+        val mutable = source.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(mutable)
+        val boxPaint = Paint().apply {
+            color = Color.argb(235, 255, 255, 255)
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint().apply {
+            color = Color.argb(120, 40, 40, 40)
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        val textPaint = Paint().apply {
+            color = Color.BLACK
+            isAntiAlias = true
         }
 
+        for (item in blocks) {
+            val rect = item.rect
+            if (item.text.isEmpty() || rect.width() <= 0 || rect.height() <= 0) continue
+            canvas.drawRect(rect, boxPaint)
+            canvas.drawRect(rect, borderPaint)
+            drawTextInRect(canvas, item.text, rect, textPaint, scale)
+        }
         return mutable
     }
 
-    private fun drawTextInRect(canvas: Canvas, text: String, rect: Rect, paint: Paint) {
+    private fun drawTextInRect(
+        canvas: Canvas,
+        text: String,
+        rect: Rect,
+        paint: Paint,
+        scale: Float
+    ) {
         val pad = 4f
         val maxWidth = (rect.width() - pad * 2).coerceAtLeast(16f)
         val maxHeight = (rect.height() - pad * 2).coerceAtLeast(16f)
 
-        var fontSize = (rect.height() * 0.45f).coerceIn(14f, 42f)
-        var lines: List<String> = emptyList()
+        val baseSize = (rect.height() * 0.45f).coerceIn(14f, 42f)
+        var fontSize = (baseSize * scale).coerceIn(10f, 96f)
+        val minSize = (10f * scale).coerceAtLeast(8f)
 
-        while (fontSize >= 12f) {
+        var lines: List<String> = wrapLines(text, maxWidth, paint.apply { textSize = fontSize })
+        while (fontSize > minSize) {
             paint.textSize = fontSize
             lines = wrapLines(text, maxWidth, paint)
             val lineHeight = paint.fontSpacing
             if (lines.size * lineHeight <= maxHeight) {
                 break
             }
-            fontSize -= 2f
+            fontSize = (fontSize - 2f).coerceAtLeast(minSize)
         }
 
         paint.textSize = fontSize
@@ -374,14 +607,17 @@ class MainActivity : AppCompatActivity() {
         return extracted.sortedBy { it.first.lowercase() }
     }
 
-    private fun showPage(index: Int) {
+    private fun showPage(index: Int, keepZoom: Boolean = false) {
         if (pageFiles.isEmpty()) return
         currentIndex = index.coerceIn(0, pageFiles.lastIndex)
         currentBitmap?.recycle()
         currentBitmap = BitmapFactory.decodeFile(pageFiles[currentIndex].absolutePath)
         pageImageView.setImageBitmap(currentBitmap)
+        if (!keepZoom) {
+            pageImageView.post { resetZoomAndFit() }
+        }
         val langLabel = supportedLangs[langSpinner.selectedItemPosition].label
-        statusText.text = "$langLabel · ${currentIndex + 1} / ${pageFiles.size} 페이지 (내부 저장됨)"
+        statusText.text = "$langLabel · ${currentIndex + 1}/${pageFiles.size}p · 글씨 ${String.format("%.2f", fontScale)}x"
     }
 
     private fun resolveZipName(uri: Uri): String {
