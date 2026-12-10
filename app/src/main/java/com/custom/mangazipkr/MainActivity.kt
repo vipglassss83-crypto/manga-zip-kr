@@ -27,7 +27,6 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import com.google.mlkit.vision.text.cyrillic.CyrillicTextRecognizerOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -61,7 +60,6 @@ class MainActivity : AppCompatActivity() {
     private val supportedLangs = listOf(
         LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
         LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
-        LangConfig("러시아어 (RU)", "ru", TranslateLanguage.RUSSIAN),
         LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE)
     )
 
@@ -119,7 +117,7 @@ class MainActivity : AppCompatActivity() {
         topRow.addView(nextBtn)
 
         statusText = TextView(this).apply {
-            text = "언어(JA/EN/RU/PT)를 고르고 ZIP 파일을 선택하세요."
+            text = "언어(JA/EN/PT)를 고르고 ZIP 파일을 선택하세요."
             textSize = 14f
             setPadding(0, 12, 0, 12)
         }
@@ -246,7 +244,6 @@ class MainActivity : AppCompatActivity() {
     private fun createRecognizer(langCode: String): TextRecognizer {
         return when (langCode) {
             "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-            "ru" -> TextRecognition.getClient(CyrillicTextRecognizerOptions.Builder().build())
             else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) // en, pt
         }
     }
