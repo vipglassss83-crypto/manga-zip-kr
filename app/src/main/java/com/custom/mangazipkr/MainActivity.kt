@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -717,10 +718,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveZipName(uri: Uri): String {
-        val last = uri.lastPathSegment ?: "comic_zip"
-        return last.substringAfterLast('/')
+        var displayName: String? = null
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        displayName = cursor.getString(idx)
+                    }
+                }
+            }
+
+        val rawName = displayName
+            ?: Uri.decode(uri.lastPathSegment ?: "comic_zip")
+        return rawName.substringAfterLast('/')
             .substringBeforeLast('.')
             .replace(Regex("[^a-zA-Z0-9가-힣_-]"), "_")
+            .ifBlank { "comic_zip" }
     }
 
     private fun isImageFile(name: String): Boolean {
