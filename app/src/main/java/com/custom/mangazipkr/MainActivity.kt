@@ -194,11 +194,11 @@ class MainActivity : AppCompatActivity() {
 
         isBusy = true
         setControlsEnabled(false)
-        statusText.text = "다운로드 폴더에 ZIP 저장 중..."
+        statusText.text = "다운로드 폴더에 덮어쓰기 저장 중..."
 
         uiScope.launch {
             try {
-                val outZipName = "${currentBookName}_ko_1.zip"
+                val outZipName = "${currentBookName}_ko.zip"
                 val savedLocation = withContext(Dispatchers.IO) {
                     val tempZip = File(cacheDir, outZipName)
                     ZipOutputStream(FileOutputStream(tempZip)).use { zos ->
@@ -217,9 +217,9 @@ class MainActivity : AppCompatActivity() {
                             zos.closeEntry()
                         }
                     }
-                    writeZipToDownloads(tempZip, outZipName)
+                    writeZipToDownloadsOverwrite(tempZip, outZipName)
                 }
-                statusText.text = "저장 완료: $savedLocation"
+                statusText.text = "덮어쓰기 완료: $savedLocation"
             } catch (e: Exception) {
                 statusText.text = "ZIP 저장 실패: ${e.message ?: "오류"}"
             } finally {
@@ -229,27 +229,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun writeZipToDownloads(sourceZip: File, fileName: String): String {
+    private fun writeZipToDownloadsOverwrite(sourceZip: File, fileName: String): String {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, "application/zip")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
             val resolver = contentResolver
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("다운로드 항목 생성 실패")
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(fileName, "%${Environment.DIRECTORY_DOWNLOADS}%")
 
-            resolver.openOutputStream(itemUri)?.use { out ->
+            var targetUri: Uri? = null
+            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, selectionArgs, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+                        targetUri = Uri.withAppendedPath(collection, id.toString())
+                    }
+                }
+
+            if (targetUri == null) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                targetUri = resolver.insert(collection, values)
+            } else {
+                val updateValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                resolver.update(targetUri!!, updateValues, null, null)
+            }
+
+            val finalUri = targetUri ?: throw IllegalStateException("다운로드 항목 생성 실패")
+            resolver.openOutputStream(finalUri, "wt")?.use { out ->
                 FileInputStream(sourceZip).use { input ->
                     input.copyTo(out)
                 }
             } ?: throw IllegalStateException("출력 스트림 열기 실패")
 
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(finalUri, doneValues, null, null)
             "Download/$fileName"
         } else {
             @Suppress("DEPRECATION")
@@ -257,7 +278,7 @@ class MainActivity : AppCompatActivity() {
             downloadsDir.mkdirs()
             val outFile = File(downloadsDir, fileName)
             FileInputStream(sourceZip).use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(outFile, false).use { output ->
                     input.copyTo(output)
                 }
             }
