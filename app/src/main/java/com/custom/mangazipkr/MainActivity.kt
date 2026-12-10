@@ -197,8 +197,9 @@ class MainActivity : AppCompatActivity() {
 
         uiScope.launch {
             try {
+                val outZipName = "${currentBookName}_ko_1.zip"
                 val savedLocation = withContext(Dispatchers.IO) {
-                    val tempZip = File(cacheDir, "${currentBookName}_ko.zip")
+                    val tempZip = File(cacheDir, outZipName)
                     ZipOutputStream(FileOutputStream(tempZip)).use { zos ->
                         val buf = ByteArray(8192)
                         pageFiles.forEachIndexed { idx, imgFile ->
@@ -215,7 +216,7 @@ class MainActivity : AppCompatActivity() {
                             zos.closeEntry()
                         }
                     }
-                    writeZipToDownloads(tempZip, "${currentBookName}_ko.zip")
+                    writeZipToDownloads(tempZip, outZipName)
                 }
                 statusText.text = "저장 완료: $savedLocation"
             } catch (e: Exception) {
