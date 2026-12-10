@@ -34,6 +34,7 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.ByteArrayOutputStream
@@ -80,7 +81,8 @@ class MainActivity : AppCompatActivity() {
     private val supportedLangs = listOf(
         LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
         LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
-        LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE)
+        LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE),
+        LangConfig("중국어 (ZH)", "zh", TranslateLanguage.CHINESE)
     )
 
     private val pageFiles = mutableListOf<File>()
@@ -574,6 +576,7 @@ class MainActivity : AppCompatActivity() {
     private fun createRecognizer(langCode: String): TextRecognizer {
         return when (langCode) {
             "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+            "zh" -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
             else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         }
     }
