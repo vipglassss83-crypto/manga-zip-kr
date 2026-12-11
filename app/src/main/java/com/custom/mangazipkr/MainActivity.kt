@@ -1,12 +1,14 @@
 package com.custom.mangazipkr
 
 import android.content.ContentValues
+import android.content.Context
 import android.graphics.*
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -15,6 +17,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -35,8 +38,8 @@ import kotlin.math.min
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        // 깃허브 Secret scanning 차단을 피하기 위해 비워둔 상태 (테스트/적용 시 따옴표 안에 키 입력)
-        private const val GEMINI_API_KEY = ""
+        private const val PREFS_NAME = "manga_zip_kr_prefs"
+        private const val KEY_GEMINI_API = "gemini_api_key"
         private const val MODEL_NAME = "gemini-3.8-flash"
         private const val REQUEST_DELAY_MS = 6500L
     }
@@ -66,6 +69,18 @@ class MainActivity : AppCompatActivity() {
     private var currentJob: Job? = null
     private var currentZipName = "translated_manga.zip"
 
+    private val prefs by lazy {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private fun getSavedApiKey(): String {
+        return prefs.getString(KEY_GEMINI_API, "")?.trim() ?: ""
+    }
+
+    private fun saveApiKey(key: String) {
+        prefs.edit().putString(KEY_GEMINI_API, key.trim()).apply()
+    }
+
     private val zipPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -89,19 +104,25 @@ class MainActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(20, 20, 20, 12)
+            setPadding(16, 16, 16, 10)
             setBackgroundColor(Color.parseColor("#1E1E1E"))
         }
 
+        val btnApiKey = Button(this).apply {
+            text = "API키"
+            setOnClickListener { showApiKeyDialog() }
+        }
+
         val btnSelectZip = Button(this).apply {
-            text = "ZIP 열기"
+            text = "ZIP열기"
             setOnClickListener {
-                if (GEMINI_API_KEY.isBlank()) {
+                if (getSavedApiKey().isBlank()) {
                     Toast.makeText(
                         this@MainActivity,
-                        "GEMINI_API_KEY가 비어 있습니다. 키를 먼저 넣어주세요!",
+                        "먼저 'API키' 버튼을 눌러 키를 입력해주세요!",
                         Toast.LENGTH_LONG
                     ).show()
+                    showApiKeyDialog()
                     return@setOnClickListener
                 }
                 zipPickerLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
@@ -131,15 +152,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            setMargins(6, 0, 6, 0)
+            setMargins(4, 0, 4, 0)
         }
+        topBar.addView(btnApiKey, btnParams)
         topBar.addView(btnSelectZip, btnParams)
         topBar.addView(btnFontMinus, btnParams)
         topBar.addView(btnFontPlus, btnParams)
         topBar.addView(btnSaveZip, btnParams)
 
+        val keyStatusText = if (getSavedApiKey().isBlank()) "API키 미등록" else "API키 등록됨"
         tvStatus = TextView(this).apply {
-            text = "AI 비전 번역 준비 완료 · 글씨 ${String.format("%.2f", fontScale)}x"
+            text = "$keyStatusText · 글씨 ${String.format("%.2f", fontScale)}x"
             setTextColor(Color.parseColor("#E0E0E0"))
             textSize = 13f
             setPadding(24, 12, 24, 12)
@@ -148,7 +171,7 @@ class MainActivity : AppCompatActivity() {
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayoutManager.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
@@ -162,6 +185,29 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(recyclerView)
 
         setContentView(rootLayout)
+    }
+
+    private fun showApiKeyDialog() {
+        val input = EditText(this).apply {
+            hint = "AI Studio에서 복사한 API 키 붙여넣기"
+            setText(getSavedApiKey())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setPadding(36, 28, 36, 28)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Gemini API 키 설정")
+            .setMessage("이 기기 내부에만 저장되며 GitHub에는 올라가지 않습니다.")
+            .setView(input)
+            .setPositiveButton("저장") { _, _ ->
+                val entered = input.text.toString().trim()
+                saveApiKey(entered)
+                val statusLabel = if (entered.isBlank()) "API키 미등록" else "API키 등록됨"
+                tvStatus.text = "$statusLabel · 글씨 ${String.format("%.2f", fontScale)}x"
+                Toast.makeText(this, "API 키가 저장되었습니다.", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun processZipFile(uri: Uri) {
@@ -279,6 +325,11 @@ class MainActivity : AppCompatActivity() {
     private class RateLimitException : Exception("429 Rate Limit")
 
     private fun callGeminiVisionApi(bitmap: Bitmap): List<SpeechBubble> {
+        val apiKey = getSavedApiKey()
+        if (apiKey.isBlank()) {
+            throw Exception("API 키가 설정되지 않았습니다.")
+        }
+
         val baos = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
         val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
@@ -318,7 +369,7 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent?key=$GEMINI_API_KEY"
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent?key=$apiKey"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
