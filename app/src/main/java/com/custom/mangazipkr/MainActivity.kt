@@ -44,7 +44,11 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "manga_zip_kr_prefs"
         private const val KEY_GEMINI_API = "gemini_api_key"
-        private const val MODEL_NAME = "gemini-3.5-flash-lite"
+        private val MODEL_CANDIDATES = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash"
+        )
         private const val REQUEST_DELAY_MS = 6500L
     }
 
@@ -185,7 +189,7 @@ class MainActivity : AppCompatActivity() {
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = LinearLayoutManager.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
@@ -323,31 +327,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun requestGeminiTranslationWithRetry(bitmap: Bitmap): List<SpeechBubble> {
-        var attempt = 0
-        while (attempt < 3) {
-            try {
-                return callGeminiVisionApi(bitmap)
-            } catch (e: RateLimitException) {
-                attempt++
-                withContext(Dispatchers.Main) {
-                    tvStatus.text = "무료 한도 잠시 대기 중 (35초 후 재시도 ${attempt}/3)..."
+        val errors = mutableListOf<String>()
+
+        for (model in MODEL_CANDIDATES) {
+            var attempt = 0
+            while (attempt < 2) {
+                try {
+                    return callGeminiVisionApi(bitmap, model)
+                } catch (e: RateLimitException) {
+                    attempt++
+                    errors.add("$model(429)")
+                    withContext(Dispatchers.Main) {
+                        tvStatus.text = "$model 한도 대기(15초) 후 재시도 ${attempt}/2..."
+                    }
+                    delay(15_000L)
+                } catch (e: TemporaryServerException) {
+                    attempt++
+                    errors.add("$model(503)")
+                    withContext(Dispatchers.Main) {
+                        tvStatus.text = "$model 혼잡(503), ${attempt * 4}초 후 재시도..."
+                    }
+                    delay(attempt * 4_000L)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    errors.add("$model: ${e.localizedMessage ?: e.javaClass.simpleName}")
+                    break
                 }
-                delay(35_000L)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                lastErrorMessage = e.stackTraceToString()
-                withContext(Dispatchers.Main) {
-                    tvStatus.text = "번역 오류(탭해확인): ${e.localizedMessage ?: e.javaClass.simpleName}"
-                }
-                return emptyList()
+            }
+        }
+
+        if (errors.isNotEmpty()) {
+            lastErrorMessage = errors.joinToString("\n")
+            withContext(Dispatchers.Main) {
+                tvStatus.text = "폴백 실패(탭해확인): ${errors.last().take(45)}"
             }
         }
         return emptyList()
     }
 
     private class RateLimitException : Exception("429 Rate Limit")
+    private class TemporaryServerException(msg: String) : Exception(msg)
 
-    private fun callGeminiVisionApi(bitmap: Bitmap): List<SpeechBubble> {
+    private fun callGeminiVisionApi(bitmap: Bitmap, modelName: String): List<SpeechBubble> {
         val apiKey = getSavedApiKey()
         if (apiKey.isBlank()) {
             throw Exception("API 키가 설정되지 않았습니다.")
@@ -405,7 +426,7 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent?key=$apiKey"
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -425,6 +446,10 @@ class MainActivity : AppCompatActivity() {
 
         val responseStream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
         val responseBody = responseStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+        if (responseCode == 503 || responseCode == 500 || responseCode == 502 || responseCode == 504) {
+            throw TemporaryServerException("API 오류 ($responseCode): $responseBody")
+        }
 
         if (responseCode !in 200..299) {
             throw Exception("API 오류 ($responseCode): $responseBody")
