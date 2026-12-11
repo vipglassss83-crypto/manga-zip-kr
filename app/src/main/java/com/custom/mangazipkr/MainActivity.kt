@@ -72,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     private var fontScale = 1.0f
     private var currentJob: Job? = null
     private var currentZipName = "translated_manga.zip"
+    private var lastErrorMessage: String? = null
 
     private val prefs by lazy {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -171,11 +172,20 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setPadding(24, 12, 24, 12)
             setBackgroundColor(Color.parseColor("#252525"))
+            setOnClickListener {
+                lastErrorMessage?.let { err ->
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("최근 번역 오류 상세")
+                        .setMessage(err)
+                        .setPositiveButton("확인", null)
+                        .show()
+                }
+            }
         }
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = LinearLayoutManager.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
@@ -217,6 +227,7 @@ class MainActivity : AppCompatActivity() {
     private fun processZipFile(uri: Uri) {
         currentJob?.cancel()
         pageList.clear()
+        lastErrorMessage = null
         adapter.notifyDataSetChanged()
         btnSaveZip.isEnabled = false
 
@@ -257,7 +268,7 @@ class MainActivity : AppCompatActivity() {
                 tempEntries.sortWith(compareBy { naturalSortKey(it.first) })
 
                 for ((name, bytes) in tempEntries) {
-                    val bmp = decodeSampledBitmap(bytes, 1600)
+                    val bmp = decodeSampledBitmap(bytes, 1400)
                     if (bmp != null) {
                         pageList.add(PageItem(fileName = name, originalBitmap = bmp))
                     }
@@ -272,6 +283,7 @@ class MainActivity : AppCompatActivity() {
                     btnSaveZip.isEnabled = true
                 }
 
+                var totalBubbles = 0
                 for (i in pageList.indices) {
                     if (!isActive) break
                     val item = pageList[i]
@@ -281,9 +293,10 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val bubbles = requestGeminiTranslationWithRetry(item.originalBitmap)
+                    totalBubbles += bubbles.size
                     item.bubbles = bubbles
                     item.renderedBitmap = renderBubblesOnBitmap(item.originalBitmap, bubbles, fontScale)
-                    item.status = "완료 (${bubbles.size}개 말풍선)"
+                    item.status = "완료 (${bubbles.size}개)"
 
                     withContext(Dispatchers.Main) {
                         adapter.notifyItemChanged(i)
@@ -295,13 +308,15 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 withContext(Dispatchers.Main) {
-                    tvStatus.text = "전체 번역 완료! (${pageList.size}장) · 글씨 ${String.format("%.2f", fontScale)}x"
+                    val errNote = lastErrorMessage?.let { " · 오류(탭해확인): ${it.take(45)}" } ?: ""
+                    tvStatus.text = "완료 (${pageList.size}장, 말풍선 ${totalBubbles}개)$errNote"
                 }
 
             } catch (e: CancellationException) {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    tvStatus.text = "오류 발생: ${e.localizedMessage}"
+                    lastErrorMessage = e.stackTraceToString()
+                    tvStatus.text = "오류(탭해확인): ${e.localizedMessage ?: e.javaClass.simpleName}"
                 }
             }
         }
@@ -320,6 +335,10 @@ class MainActivity : AppCompatActivity() {
                 delay(35_000L)
             } catch (e: Exception) {
                 e.printStackTrace()
+                lastErrorMessage = e.stackTraceToString()
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "번역 오류(탭해확인): ${e.localizedMessage ?: e.javaClass.simpleName}"
+                }
                 return emptyList()
             }
         }
@@ -339,15 +358,29 @@ class MainActivity : AppCompatActivity() {
         val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
 
         val prompt = """
-            너는 한국 정식 출판 만화/웹툰 감수자이자 번역가야. 기계번역투(~한다, ~것이다, 어색한 직역)를 절대 쓰지 말고, 만화 컷의 표정·상황·상하관계·반말/존댓말을 파악해서 한국인이 읽을 때 찰떡같이 자연스러운 구어체 만화 대사로 번역해 줘.
-            - 캐릭터가 화났으면 거칠거나 톡 쏘게, 당황했으면 횡설수설하거나 짧게, 장난치면 가볍고 능청스럽게 살려.
-            - 말풍선 안에 깔끔하게 들어가도록 너무 길지 않게 압축해서 써 줘.
-            - 단순 효과음이나 배경 잡글씨는 빼고 실제 대사·속마음·나레이션만 잡아.
-            - box_2d는 말풍선 외곽선 바깥까지 넓게 잡지 말고, 말풍선 안쪽 글자가 들어있는 영역만 정확히 [ymin, xmin, ymax, xmax] (0~1000)로 지정해.
-
-            반드시 JSON 배열만 출력해:
-            [{"box_2d": [120, 450, 260, 680], "ko": "야, 너 지금 뭐 하는 거야?"}]
+            만화 페이지의 모든 말풍선과 나레이션 대사를 찾아 자연스러운 구어체 한국어로 번역해 줘.
+            직역투(~한다, ~것이다)를 피하고 만화 말투로 압축해서 써 줘.
+            효과음(쾅, 쓱 등)은 제외하고 실제 대사만 추출해.
+            box_2d는 [ymin, xmin, ymax, xmax] (0~1000 정수)로 글자 영역을 감싸게 잡아줘.
         """.trimIndent()
+
+        val responseSchema = JSONObject().apply {
+            put("type", "ARRAY")
+            put("items", JSONObject().apply {
+                put("type", "OBJECT")
+                put("properties", JSONObject().apply {
+                    put("box_2d", JSONObject().apply {
+                        put("type", "ARRAY")
+                        put("items", JSONObject().apply { put("type", "INTEGER") })
+                    })
+                    put("ko", JSONObject().apply { put("type", "STRING") })
+                })
+                put("required", JSONArray().apply {
+                    put("box_2d")
+                    put("ko")
+                })
+            })
+        }
 
         val requestJson = JSONObject().apply {
             put("contents", JSONArray().apply {
@@ -366,8 +399,9 @@ class MainActivity : AppCompatActivity() {
                 })
             })
             put("generationConfig", JSONObject().apply {
-                put("temperature", 0.75)
+                put("temperature", 0.7)
                 put("responseMimeType", "application/json")
+                put("responseSchema", responseSchema)
             })
         }
 
@@ -402,21 +436,41 @@ class MainActivity : AppCompatActivity() {
     private fun parseGeminiResponse(responseBody: String): List<SpeechBubble> {
         val result = mutableListOf<SpeechBubble>()
         val root = JSONObject(responseBody)
-        val candidates = root.optJSONArray("candidates") ?: return result
-        if (candidates.length() == 0) return result
-
-        val content = candidates.getJSONObject(0).optJSONObject("content") ?: return result
-        val parts = content.optJSONArray("parts") ?: return result
-        if (parts.length() == 0) return result
-
-        var rawText = parts.getJSONObject(0).optString("text", "").trim()
-        if (rawText.startsWith("```")) {
-            rawText = rawText.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        val candidates = root.optJSONArray("candidates")
+            ?: throw Exception("응답 candidates 없음: ${responseBody.take(300)}")
+        if (candidates.length() == 0) {
+            throw Exception("응답 candidates 비어있음: ${responseBody.take(300)}")
         }
 
-        val jsonArray = JSONArray(rawText)
+        val content = candidates.getJSONObject(0).optJSONObject("content")
+            ?: throw Exception("응답 content 없음: ${responseBody.take(300)}")
+        val parts = content.optJSONArray("parts")
+            ?: throw Exception("응답 parts 없음: ${responseBody.take(300)}")
+
+        var rawJsonText: String? = null
+        for (p in 0 until parts.length()) {
+            val partObj = parts.optJSONObject(p) ?: continue
+            if (partObj.optBoolean("thought", false)) continue
+            val txt = partObj.optString("text", "").trim()
+            if (txt.isNotEmpty()) {
+                rawJsonText = txt
+                break
+            }
+        }
+
+        var cleaned = rawJsonText ?: throw Exception("응답 text 파트 없음: ${responseBody.take(300)}")
+        if (cleaned.startsWith("```")) {
+            cleaned = cleaned.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        }
+
+        val jsonArray = try {
+            JSONArray(cleaned)
+        } catch (e: Exception) {
+            throw Exception("JSON 파싱 실패: ${cleaned.take(300)}")
+        }
+
         for (i in 0 until jsonArray.length()) {
-            val obj = jsonArray.getJSONObject(i)
+            val obj = jsonArray.optJSONObject(i) ?: continue
             val box = obj.optJSONArray("box_2d") ?: continue
             val koText = obj.optString("ko", "").trim()
             if (box.length() == 4 && koText.isNotEmpty()) {
