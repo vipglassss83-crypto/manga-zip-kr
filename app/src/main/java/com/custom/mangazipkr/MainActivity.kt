@@ -1,5 +1,6 @@
 package com.custom.mangazipkr
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.*
@@ -13,7 +14,10 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.Base64
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,7 +44,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "manga_zip_kr_prefs"
         private const val KEY_GEMINI_API = "gemini_api_key"
-        private const val MODEL_NAME = "gemini-3.8-flash"
+        private const val MODEL_NAME = "gemini-2.5-flash"
         private const val REQUEST_DELAY_MS = 6500L
     }
 
@@ -162,7 +166,7 @@ class MainActivity : AppCompatActivity() {
 
         val keyStatusText = if (getSavedApiKey().isBlank()) "API키 미등록" else "API키 등록됨"
         tvStatus = TextView(this).apply {
-            text = "$keyStatusText · 글씨 ${String.format("%.2f", fontScale)}x"
+            text = "$keyStatusText · 말풍선내식자 · 글씨 ${String.format("%.2f", fontScale)}x"
             setTextColor(Color.parseColor("#E0E0E0"))
             textSize = 13f
             setPadding(24, 12, 24, 12)
@@ -171,7 +175,7 @@ class MainActivity : AppCompatActivity() {
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = LinearLayoutManager.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
@@ -335,16 +339,14 @@ class MainActivity : AppCompatActivity() {
         val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
 
         val prompt = """
-            너는 전문 만화 식자 및 번역가야.
-            이 만화 페이지 이미지에서 대사가 들어있는 모든 말풍선과 나레이션 박스를 찾아서, 원어(러시아어, 일본어, 영어, 스페인어 등 무엇이든)를 문맥과 캐릭터 말투에 어울리는 아주 자연스러운 구어체 한국어로 번역해 줘.
-            단순 의성어/의태어 배경 효과음은 제외하고 실제 읽어야 할 대사만 추출해.
-            
-            반드시 아래 JSON 배열 형식으로만 응답하고 다른 설명은 절대 붙이지 마.
-            좌표(box_2d)는 이미지 전체 크기를 0~1000으로 정규화한 [ymin, xmin, ymax, xmax] 정수 배열이야.
-            
-            [
-              {"box_2d": [120, 450, 260, 680], "ko": "자연스러운 한국어 번역 대사"}
-            ]
+            너는 한국 정식 출판 만화/웹툰 감수자이자 번역가야. 기계번역투(~한다, ~것이다, 어색한 직역)를 절대 쓰지 말고, 만화 컷의 표정·상황·상하관계·반말/존댓말을 파악해서 한국인이 읽을 때 찰떡같이 자연스러운 구어체 만화 대사로 번역해 줘.
+            - 캐릭터가 화났으면 거칠거나 톡 쏘게, 당황했으면 횡설수설하거나 짧게, 장난치면 가볍고 능청스럽게 살려.
+            - 말풍선 안에 깔끔하게 들어가도록 너무 길지 않게 압축해서 써 줘.
+            - 단순 효과음이나 배경 잡글씨는 빼고 실제 대사·속마음·나레이션만 잡아.
+            - box_2d는 말풍선 외곽선 바깥까지 넓게 잡지 말고, 말풍선 안쪽 글자가 들어있는 영역만 정확히 [ymin, xmin, ymax, xmax] (0~1000)로 지정해.
+
+            반드시 JSON 배열만 출력해:
+            [{"box_2d": [120, 450, 260, 680], "ko": "야, 너 지금 뭐 하는 거야?"}]
         """.trimIndent()
 
         val requestJson = JSONObject().apply {
@@ -364,7 +366,7 @@ class MainActivity : AppCompatActivity() {
                 })
             })
             put("generationConfig", JSONObject().apply {
-                put("temperature", 0.3)
+                put("temperature", 0.75)
                 put("responseMimeType", "application/json")
             })
         }
@@ -432,6 +434,7 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    // 말풍선 배경색을 샘플링해 원문 글자만 지우고 그 자리에 한국어 대사만 식자
     private fun renderBubblesOnBitmap(
         source: Bitmap,
         bubbles: List<SpeechBubble>,
@@ -444,36 +447,34 @@ class MainActivity : AppCompatActivity() {
         val w = outBitmap.width.toFloat()
         val h = outBitmap.height.toFloat()
 
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CCCCCC")
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-        }
-
         for (b in bubbles) {
-            val left = (b.xmin / 1000f) * w
-            val top = (b.ymin / 1000f) * h
-            val right = (b.xmax / 1000f) * w
-            val bottom = (b.ymax / 1000f) * h
+            val left = ((b.xmin / 1000f) * w).toInt().coerceIn(0, outBitmap.width - 1)
+            val top = ((b.ymin / 1000f) * h).toInt().coerceIn(0, outBitmap.height - 1)
+            val right = ((b.xmax / 1000f) * w).toInt().coerceIn(left + 1, outBitmap.width)
+            val bottom = ((b.ymax / 1000f) * h).toInt().coerceIn(top + 1, outBitmap.height)
 
-            val boxWidth = max(40f, right - left)
-            val boxHeight = max(30f, bottom - top)
+            val boxWidth = max(40f, (right - left).toFloat())
+            val boxHeight = max(30f, (bottom - top).toFloat())
 
-            val rect = RectF(left, top, left + boxWidth, top + boxHeight)
-            canvas.drawRoundRect(rect, 14f, 14f, bgPaint)
-            canvas.drawRoundRect(rect, 14f, 14f, borderPaint)
+            // 말풍선 가장자리 픽셀 중 가장 밝은 색(말풍선 속 배경색)을 추정해서 원문 글자만 지움
+            val bgColor = sampleBubbleBackgroundColor(source, left, top, right, bottom)
+            val isDarkBg = Color.luminance(bgColor) < 0.45f
+            val textColor = if (isDarkBg) Color.WHITE else Color.BLACK
+            val outlineColor = if (isDarkBg) Color.BLACK else Color.WHITE
 
-            val padding = 8f
+            val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = bgColor
+                style = Paint.Style.FILL
+            }
+            canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), erasePaint)
+
+            val padding = 6f
             val innerWidth = max(20, (boxWidth - padding * 2).toInt())
             val innerHeight = max(20, (boxHeight - padding * 2).toInt())
 
-            var textSizePx = max(16f, min(boxWidth / 7f, boxHeight / 3.5f)) * scale
+            var textSizePx = max(16f, min(boxWidth / 6.8f, boxHeight / 3.2f)) * scale
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.BLACK
+                color = textColor
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textSize = textSizePx
             }
@@ -485,14 +486,53 @@ class MainActivity : AppCompatActivity() {
                 staticLayout = buildStaticLayout(b.translatedText, textPaint, innerWidth)
             }
 
+            val outlinePaint = TextPaint(textPaint).apply {
+                color = outlineColor
+                style = Paint.Style.STROKE
+                strokeWidth = max(2.5f, textSizePx * 0.14f)
+                strokeJoin = Paint.Join.ROUND
+            }
+            val outlineLayout = buildStaticLayout(b.translatedText, outlinePaint, innerWidth)
+
             canvas.save()
             val offsetY = top + padding + max(0f, (innerHeight - staticLayout.height) / 2f)
             canvas.translate(left + padding, offsetY)
+            outlineLayout.draw(canvas)
             staticLayout.draw(canvas)
             canvas.restore()
         }
 
         return outBitmap
+    }
+
+    private fun sampleBubbleBackgroundColor(
+        bmp: Bitmap,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int
+    ): Int {
+        val samplePoints = listOf(
+            Pair(left + 2, top + 2),
+            Pair(right - 3, top + 2),
+            Pair(left + 2, bottom - 3),
+            Pair(right - 3, bottom - 3),
+            Pair((left + right) / 2, top + 2),
+            Pair((left + right) / 2, bottom - 3)
+        )
+        var bestColor = Color.WHITE
+        var highestLuminance = -1f
+        for ((px, py) in samplePoints) {
+            val sx = px.coerceIn(0, bmp.width - 1)
+            val sy = py.coerceIn(0, bmp.height - 1)
+            val c = bmp.getPixel(sx, sy)
+            val lum = Color.luminance(c)
+            if (lum > highestLuminance) {
+                highestLuminance = lum
+                bestColor = c
+            }
+        }
+        return bestColor
     }
 
     private fun buildStaticLayout(text: String, paint: TextPaint, width: Int): StaticLayout {
@@ -575,13 +615,112 @@ class MainActivity : AppCompatActivity() {
         return str.replace(Regex("\\d+")) { it.value.padStart(8, '0') }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    inner class ZoomablePageView(context: Context) : androidx.appcompat.widget.AppCompatImageView(context) {
+        private var scaleFactor = 1.0f
+        private var lastTouchX = 0f
+        private var lastTouchY = 0f
+        private var isDragging = false
+
+        private val scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prevScale = scaleFactor
+                    scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(1.0f, 4.0f)
+                    if (scaleFactor != prevScale) {
+                        scaleX = scaleFactor
+                        scaleY = scaleFactor
+                        pivotX = detector.focusX
+                        pivotY = detector.focusY
+                        if (scaleFactor <= 1.01f) {
+                            resetZoom()
+                        }
+                        parent?.requestDisallowInterceptTouchEvent(scaleFactor > 1.01f)
+                    }
+                    return true
+                }
+            }
+        )
+
+        private val doubleTapDetector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (scaleFactor > 1.05f) {
+                        resetZoom()
+                    } else {
+                        scaleFactor = 2.0f
+                        pivotX = e.x
+                        pivotY = e.y
+                        scaleX = scaleFactor
+                        scaleY = scaleFactor
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    return true
+                }
+            }
+        )
+
+        fun resetZoom() {
+            scaleFactor = 1.0f
+            scaleX = 1.0f
+            scaleY = 1.0f
+            translationX = 0f
+            translationY = 0f
+            isDragging = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            doubleTapDetector.onTouchEvent(event)
+
+            if (event.pointerCount >= 2 || scaleFactor > 1.01f) {
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    isDragging = scaleFactor > 1.01f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (scaleFactor > 1.01f && !scaleDetector.isInProgress) {
+                        if (!isDragging) {
+                            lastTouchX = event.x
+                            lastTouchY = event.y
+                            isDragging = true
+                        }
+                        val dx = event.x - lastTouchX
+                        val dy = event.y - lastTouchY
+                        val maxTx = (width * (scaleFactor - 1f)) / 2f
+                        val maxTy = (height * (scaleFactor - 1f)) / 2f
+                        translationX = (translationX + dx).coerceIn(-maxTx, maxTx)
+                        translationY = (translationY + dy).coerceIn(-maxTy, maxTy)
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDragging = false
+                    if (scaleFactor <= 1.01f) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+            }
+            return true
+        }
+    }
+
     inner class PageAdapter(private val items: List<PageItem>) :
         RecyclerView.Adapter<PageAdapter.PageViewHolder>() {
 
-        inner class PageViewHolder(val imageView: ImageView) : RecyclerView.ViewHolder(imageView)
+        inner class PageViewHolder(val imageView: ZoomablePageView) : RecyclerView.ViewHolder(imageView)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
-            val iv = ImageView(parent.context).apply {
+            val iv = ZoomablePageView(parent.context).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -594,6 +733,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: PageViewHolder, position: Int) {
+            holder.imageView.resetZoom()
             val item = items[position]
             holder.imageView.setImageBitmap(item.renderedBitmap ?: item.originalBitmap)
         }
