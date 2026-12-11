@@ -1,889 +1,552 @@
 package com.custom.mangazipkr
 
 import android.content.ContentValues
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.Rect
+import android.graphics.*
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.provider.OpenableColumns
-import android.view.GestureDetector
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.Base64
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.ScaleGestureDetector
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.Spinner
-import android.widget.TextView
+import android.view.ViewGroup
+import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.util.concurrent.Executors
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
-    private lateinit var pageImageView: ImageView
-    private lateinit var langSpinner: Spinner
-    private lateinit var selectBtn: Button
-    private lateinit var fontSmallerBtn: Button
-    private lateinit var fontLargerBtn: Button
-    private lateinit var exportZipBtn: Button
+    companion object {
+        // 깃허브 Secret scanning 차단을 피하기 위해 비워둔 상태 (테스트/적용 시 따옴표 안에 키 입력)
+        private const val GEMINI_API_KEY = ""
+        private const val MODEL_NAME = "gemini-3.8-flash"
+        private const val REQUEST_DELAY_MS = 6500L
+    }
 
-    private val uiScope = CoroutineScope(Dispatchers.Main + Job())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
-
-    private data class LangConfig(
-        val label: String,
-        val code: String,
-        val mlkitLang: String?
+    data class SpeechBubble(
+        val ymin: Int,
+        val xmin: Int,
+        val ymax: Int,
+        val xmax: Int,
+        val translatedText: String
     )
 
-    private data class TranslatedBlock(
-        val rect: Rect,
-        val text: String
+    data class PageItem(
+        val fileName: String,
+        val originalBitmap: Bitmap,
+        var bubbles: List<SpeechBubble> = emptyList(),
+        var renderedBitmap: Bitmap? = null,
+        var status: String = "대기 중"
     )
 
-    private val supportedLangs = listOf(
-        LangConfig("자동 인식 (AUTO)", "auto", null),
-        LangConfig("일본어 (JA)", "ja", TranslateLanguage.JAPANESE),
-        LangConfig("영어 (EN)", "en", TranslateLanguage.ENGLISH),
-        LangConfig("스페인어 (ES)", "es", TranslateLanguage.SPANISH),
-        LangConfig("포르투갈어 (PT)", "pt", TranslateLanguage.PORTUGUESE),
-        LangConfig("중국어 (ZH)", "zh", TranslateLanguage.CHINESE)
-    )
+    private val pageList = mutableListOf<PageItem>()
+    private lateinit var adapter: PageAdapter
+    private lateinit var tvStatus: TextView
+    private lateinit var btnSaveZip: Button
 
-    private val pageFiles = mutableListOf<File>()
-    private val rawImageCache = mutableMapOf<Int, ByteArray>()
-    private val translatedBlocksCache = mutableMapOf<Int, List<TranslatedBlock>>()
-
-    private var currentBookName: String = "comic_ko"
-    private var currentBitmap: Bitmap? = null
-    private var currentIndex = 0
     private var fontScale = 1.0f
-    private var isBusy = false
+    private var currentJob: Job? = null
+    private var currentZipName = "translated_manga.zip"
 
-    private val imageMatrix = Matrix()
-    private val matrixValues = FloatArray(9)
-    private var zoomScale = 1.0f
-    private val minZoom = 1.0f
-    private val maxZoom = 4.0f
-    private var lastPanX = 0f
-    private var lastPanY = 0f
-    private var isPanning = false
-
-    private lateinit var scaleDetector: ScaleGestureDetector
-    private lateinit var gestureDetector: GestureDetector
-
-    private val pickZipLauncher =
-        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-            if (uri != null && !isBusy) {
-                importAndTranslateBook(uri)
-            }
+    private val zipPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            processZipFile(uri)
         }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = LinearLayout(this).apply {
+        val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16, 16, 16, 16)
-        }
-
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        selectBtn = Button(this).apply {
-            text = "ZIP"
-            setOnClickListener { pickZipLauncher.launch("application/zip") }
-        }
-
-        langSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                supportedLangs.map { it.code.uppercase() }
+            setBackgroundColor(Color.parseColor("#121212"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
-        fontSmallerBtn = Button(this).apply {
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(20, 20, 20, 12)
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        }
+
+        val btnSelectZip = Button(this).apply {
+            text = "ZIP 열기"
+            setOnClickListener {
+                if (GEMINI_API_KEY.isBlank()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "GEMINI_API_KEY가 비어 있습니다. 키를 먼저 넣어주세요!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
+                zipPickerLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+            }
+        }
+
+        val btnFontMinus = Button(this).apply {
             text = "글씨-"
-            setOnClickListener { changeFontScale(-0.15f) }
+            setOnClickListener {
+                fontScale = max(0.6f, fontScale - 0.1f)
+                reRenderAllPages()
+            }
         }
 
-        fontLargerBtn = Button(this).apply {
+        val btnFontPlus = Button(this).apply {
             text = "글씨+"
-            setOnClickListener { changeFontScale(+0.15f) }
+            setOnClickListener {
+                fontScale = min(2.0f, fontScale + 0.1f)
+                reRenderAllPages()
+            }
         }
 
-        exportZipBtn = Button(this).apply {
+        btnSaveZip = Button(this).apply {
             text = "ZIP저장"
-            setOnClickListener { exportTranslatedZip() }
+            isEnabled = false
+            setOnClickListener { saveTranslatedZip() }
         }
 
-        topRow.addView(selectBtn)
-        topRow.addView(langSpinner)
-        topRow.addView(fontSmallerBtn)
-        topRow.addView(fontLargerBtn)
-        topRow.addView(exportZipBtn)
+        val btnParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            setMargins(6, 0, 6, 0)
+        }
+        topBar.addView(btnSelectZip, btnParams)
+        topBar.addView(btnFontMinus, btnParams)
+        topBar.addView(btnFontPlus, btnParams)
+        topBar.addView(btnSaveZip, btnParams)
 
-        statusText = TextView(this).apply {
-            text = "좌·우 이동 / 핀치 줌 · 글씨 ${String.format("%.2f", fontScale)}x"
+        tvStatus = TextView(this).apply {
+            text = "AI 비전 번역 준비 완료 · 글씨 ${String.format("%.2f", fontScale)}x"
+            setTextColor(Color.parseColor("#E0E0E0"))
             textSize = 13f
-            setPadding(0, 8, 0, 8)
+            setPadding(24, 12, 24, 12)
+            setBackgroundColor(Color.parseColor("#252525"))
         }
 
-        pageImageView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.MATRIX
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+        val recyclerView = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            layoutParams = LinearLayoutManager.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            post { resetZoomAndFit() }
-            setOnTouchListener { _, event -> handleImageTouch(event) }
         }
+        adapter = PageAdapter(pageList)
+        recyclerView.adapter = adapter
 
-        setupGestures()
+        rootLayout.addView(topBar)
+        rootLayout.addView(tvStatus)
+        rootLayout.addView(recyclerView)
 
-        root.addView(topRow)
-        root.addView(statusText)
-        root.addView(pageImageView)
-
-        setContentView(root)
+        setContentView(rootLayout)
     }
 
-    private fun exportTranslatedZip() {
-        if (isBusy) return
-        if (pageFiles.isEmpty()) {
-            statusText.text = "먼저 ZIP을 선택해 번역된 페이지가 있어야 합니다."
-            return
-        }
+    private fun processZipFile(uri: Uri) {
+        currentJob?.cancel()
+        pageList.clear()
+        adapter.notifyDataSetChanged()
+        btnSaveZip.isEnabled = false
 
-        isBusy = true
-        setControlsEnabled(false)
-        statusText.text = "다운로드 폴더에 덮어쓰기 저장 중..."
+        currentJob = lifecycleScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) {
+                tvStatus.text = "ZIP 파일 압축 해제 중..."
+            }
 
-        uiScope.launch {
             try {
-                val outZipName = "${currentBookName}_ko.zip"
-                val savedLocation = withContext(Dispatchers.IO) {
-                    val tempZip = File(cacheDir, outZipName)
-                    ZipOutputStream(FileOutputStream(tempZip)).use { zos ->
-                        val buf = ByteArray(8192)
-                        pageFiles.forEachIndexed { idx, imgFile ->
-                            if (!imgFile.exists()) return@forEachIndexed
-                            val entryName = String.format("%04d.jpg", idx + 1)
-                            zos.putNextEntry(ZipEntry(entryName))
-                            FileInputStream(imgFile).use { fis ->
-                                var len = fis.read(buf)
-                                while (len > 0) {
-                                    zos.write(buf, 0, len)
-                                    len = fis.read(buf)
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (cursor.moveToFirst() && nameIndex >= 0) {
+                        val origName = cursor.getString(nameIndex)
+                        currentZipName = origName.substringBeforeLast(".") + "_KR.zip"
+                    }
+                }
+
+                val tempEntries = mutableListOf<Pair<String, ByteArray>>()
+                contentResolver.openInputStream(uri)?.use { inputStream ->
+                    ZipInputStream(inputStream).use { zis ->
+                        var entry: ZipEntry? = zis.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory) {
+                                val name = entry.name
+                                val lower = name.lowercase()
+                                if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                                    lower.endsWith(".png") || lower.endsWith(".webp")
+                                ) {
+                                    tempEntries.add(name to zis.readBytes())
                                 }
                             }
-                            zos.closeEntry()
+                            zis.closeEntry()
+                            entry = zis.nextEntry
                         }
                     }
-                    writeZipToDownloadsOverwrite(tempZip, outZipName)
                 }
-                statusText.text = "덮어쓰기 완료: $savedLocation"
+
+                tempEntries.sortWith(compareBy { naturalSortKey(it.first) })
+
+                for ((name, bytes) in tempEntries) {
+                    val bmp = decodeSampledBitmap(bytes, 1600)
+                    if (bmp != null) {
+                        pageList.add(PageItem(fileName = name, originalBitmap = bmp))
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    adapter.notifyDataSetChanged()
+                    if (pageList.isEmpty()) {
+                        tvStatus.text = "ZIP 안에 이미지 파일이 없습니다."
+                        return@withContext
+                    }
+                    btnSaveZip.isEnabled = true
+                }
+
+                for (i in pageList.indices) {
+                    if (!isActive) break
+                    val item = pageList[i]
+
+                    withContext(Dispatchers.Main) {
+                        tvStatus.text = "AI 번역 중 (${i + 1} / ${pageList.size}) - ${item.fileName.substringAfterLast("/")}"
+                    }
+
+                    val bubbles = requestGeminiTranslationWithRetry(item.originalBitmap)
+                    item.bubbles = bubbles
+                    item.renderedBitmap = renderBubblesOnBitmap(item.originalBitmap, bubbles, fontScale)
+                    item.status = "완료 (${bubbles.size}개 말풍선)"
+
+                    withContext(Dispatchers.Main) {
+                        adapter.notifyItemChanged(i)
+                    }
+
+                    if (i < pageList.size - 1 && isActive) {
+                        delay(REQUEST_DELAY_MS)
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "전체 번역 완료! (${pageList.size}장) · 글씨 ${String.format("%.2f", fontScale)}x"
+                }
+
+            } catch (e: CancellationException) {
             } catch (e: Exception) {
-                statusText.text = "ZIP 저장 실패: ${e.message ?: "오류"}"
-            } finally {
-                isBusy = false
-                setControlsEnabled(true)
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "오류 발생: ${e.localizedMessage}"
+                }
             }
         }
     }
 
-    private fun writeZipToDownloadsOverwrite(sourceZip: File, fileName: String): String {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = contentResolver
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf(fileName, "%${Environment.DIRECTORY_DOWNLOADS}%")
-
-            var targetUri: Uri? = null
-            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, selectionArgs, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                        targetUri = Uri.withAppendedPath(collection, id.toString())
-                    }
-                }
-
-            if (targetUri == null) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                targetUri = resolver.insert(collection, values)
-            } else {
-                val updateValues = ContentValues().apply {
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                resolver.update(targetUri!!, updateValues, null, null)
-            }
-
-            val finalUri = targetUri ?: throw IllegalStateException("다운로드 항목 생성 실패")
-            resolver.openOutputStream(finalUri, "wt")?.use { out ->
-                FileInputStream(sourceZip).use { input ->
-                    input.copyTo(out)
-                }
-            } ?: throw IllegalStateException("출력 스트림 열기 실패")
-
-            val doneValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }
-            resolver.update(finalUri, doneValues, null, null)
-            "Download/$fileName"
-        } else {
-            @Suppress("DEPRECATION")
-            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            downloadsDir.mkdirs()
-            val outFile = File(downloadsDir, fileName)
-            FileInputStream(sourceZip).use { input ->
-                FileOutputStream(outFile, false).use { output ->
-                    input.copyTo(output)
-                }
-            }
-            outFile.absolutePath
-        }
-    }
-
-    private fun setupGestures() {
-        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val factor = detector.scaleFactor
-                val targetZoom = (zoomScale * factor).coerceIn(minZoom, maxZoom)
-                val actualFactor = targetZoom / zoomScale
-                zoomScale = targetZoom
-                imageMatrix.postScale(actualFactor, actualFactor, detector.focusX, detector.focusY)
-                clampMatrixTranslation()
-                pageImageView.imageMatrix = imageMatrix
-                return true
-            }
-        })
-
-        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                resetZoomAndFit()
-                return true
-            }
-
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if (pageFiles.isEmpty()) return false
-                val width = pageImageView.width
-                if (width <= 0) return false
-                if (e.x < width * 0.35f) {
-                    showPage(currentIndex - 1)
-                } else if (e.x > width * 0.65f) {
-                    showPage(currentIndex + 1)
-                }
-                return true
-            }
-        })
-    }
-
-    private fun handleImageTouch(event: MotionEvent): Boolean {
-        scaleDetector.onTouchEvent(event)
-        gestureDetector.onTouchEvent(event)
-
-        if (!scaleDetector.isInProgress) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastPanX = event.x
-                    lastPanY = event.y
-                    isPanning = zoomScale > 1.01f
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (isPanning && event.pointerCount == 1) {
-                        val dx = event.x - lastPanX
-                        val dy = event.y - lastPanY
-                        lastPanX = event.x
-                        lastPanY = event.y
-                        imageMatrix.postTranslate(dx, dy)
-                        clampMatrixTranslation()
-                        pageImageView.imageMatrix = imageMatrix
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    isPanning = false
-                }
-            }
-        }
-        return true
-    }
-
-    private fun resetZoomAndFit() {
-        val drawable = pageImageView.drawable ?: return
-        val viewW = pageImageView.width.toFloat()
-        val viewH = pageImageView.height.toFloat()
-        val bmpW = drawable.intrinsicWidth.toFloat()
-        val bmpH = drawable.intrinsicHeight.toFloat()
-        if (viewW <= 0f || viewH <= 0f || bmpW <= 0f || bmpH <= 0f) return
-
-        val fitScale = minOf(viewW / bmpW, viewH / bmpH)
-        val dx = (viewW - bmpW * fitScale) * 0.5f
-        val dy = (viewH - bmpH * fitScale) * 0.5f
-
-        zoomScale = 1.0f
-        imageMatrix.reset()
-        imageMatrix.postScale(fitScale, fitScale)
-        imageMatrix.postTranslate(dx, dy)
-        pageImageView.imageMatrix = imageMatrix
-    }
-
-    private fun clampMatrixTranslation() {
-        val drawable = pageImageView.drawable ?: return
-        val viewW = pageImageView.width.toFloat()
-        val viewH = pageImageView.height.toFloat()
-        val bmpW = drawable.intrinsicWidth.toFloat()
-        val bmpH = drawable.intrinsicHeight.toFloat()
-        if (viewW <= 0f || viewH <= 0f || bmpW <= 0f || bmpH <= 0f) return
-
-        imageMatrix.getValues(matrixValues)
-        val scaleX = matrixValues[Matrix.MSCALE_X]
-        val scaleY = matrixValues[Matrix.MSCALE_Y]
-        var transX = matrixValues[Matrix.MTRANS_X]
-        var transY = matrixValues[Matrix.MTRANS_Y]
-
-        val scaledW = bmpW * scaleX
-        val scaledH = bmpH * scaleY
-
-        transX = if (scaledW <= viewW) {
-            (viewW - scaledW) * 0.5f
-        } else {
-            transX.coerceIn(viewW - scaledW, 0f)
-        }
-
-        transY = if (scaledH <= viewH) {
-            (viewH - scaledH) * 0.5f
-        } else {
-            transY.coerceIn(viewH - scaledH, 0f)
-        }
-
-        matrixValues[Matrix.MTRANS_X] = transX
-        matrixValues[Matrix.MTRANS_Y] = transY
-        imageMatrix.setValues(matrixValues)
-    }
-
-    private fun setControlsEnabled(enabled: Boolean) {
-        selectBtn.isEnabled = enabled
-        fontSmallerBtn.isEnabled = enabled
-        fontLargerBtn.isEnabled = enabled
-        exportZipBtn.isEnabled = enabled
-        langSpinner.isEnabled = enabled
-    }
-
-    private fun changeFontScale(delta: Float) {
-        if (isBusy) return
-        val nextScale = (fontScale + delta).coerceIn(0.6f, 2.2f)
-        if (nextScale == fontScale) return
-        fontScale = nextScale
-
-        if (pageFiles.isEmpty()) {
-            statusText.text = "현재 글씨 배율: ${String.format("%.2f", fontScale)}x"
-            return
-        }
-
-        val rawBytes = rawImageCache[currentIndex]
-        val blocks = translatedBlocksCache[currentIndex]
-        if (rawBytes == null || blocks == null) {
-            statusText.text = "원본 캐시가 없어 글씨를 다시 그릴 수 없습니다. (${String.format("%.2f", fontScale)}x)"
-            return
-        }
-
-        isBusy = true
-        setControlsEnabled(false)
-        statusText.text = "글씨 크기(${String.format("%.2f", fontScale)}x) 적용 중..."
-
-        uiScope.launch {
+    private suspend fun requestGeminiTranslationWithRetry(bitmap: Bitmap): List<SpeechBubble> {
+        var attempt = 0
+        while (attempt < 3) {
             try {
-                val outFile = withContext(Dispatchers.IO) {
-                    val raw = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                        ?: return@withContext null
-                    try {
-                        val rendered = renderTranslatedBitmap(raw, blocks, fontScale)
-                        val targetFile = pageFiles[currentIndex]
-                        FileOutputStream(targetFile).use { fos ->
-                            rendered.compress(Bitmap.CompressFormat.JPEG, 88, fos)
-                        }
-                        if (rendered != raw) rendered.recycle()
-                        targetFile
-                    } finally {
-                        raw.recycle()
-                    }
+                return callGeminiVisionApi(bitmap)
+            } catch (e: RateLimitException) {
+                attempt++
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "무료 한도 잠시 대기 중 (35초 후 재시도 ${attempt}/3)..."
                 }
-
-                if (outFile != null) {
-                    showPage(currentIndex, keepZoom = true)
-                } else {
-                    statusText.text = "글씨 크기 적용에 실패했습니다."
-                }
-            } finally {
-                isBusy = false
-                setControlsEnabled(true)
-            }
-        }
-    }
-
-    private fun importAndTranslateBook(uri: Uri) {
-        val langConfig = supportedLangs[langSpinner.selectedItemPosition]
-        val bookName = resolveZipName(uri)
-        currentBookName = "${bookName}_${langConfig.code}"
-        val bookDir = File(filesDir, "manga_library/$currentBookName").apply {
-            mkdirs()
-        }
-
-        pageFiles.clear()
-        rawImageCache.clear()
-        translatedBlocksCache.clear()
-        currentIndex = 0
-
-        val existing = bookDir.listFiles { f -> f.isFile && isImageFile(f.name) }
-            ?.sortedBy { it.name.lowercase() }
-            .orEmpty()
-
-        if (existing.isNotEmpty()) {
-            pageFiles.addAll(existing)
-            statusText.text = "저장된 번역본 불러옴 (${langConfig.label})"
-            showPage(0)
-            return
-        }
-
-        isBusy = true
-        setControlsEnabled(false)
-        statusText.text = "${langConfig.label} 준비 중..."
-
-        uiScope.launch {
-            val translators = mutableMapOf<String, Translator>()
-            val recognizers = mutableListOf<TextRecognizer>()
-            try {
-                val isAuto = langConfig.code == "auto"
-                val fixedMlkitLang = langConfig.mlkitLang ?: TranslateLanguage.JAPANESE
-
-                if (!isAuto) {
-                    val recognizer = createRecognizerForMlkitLang(fixedMlkitLang)
-                    recognizers.add(recognizer)
-                    translators[fixedMlkitLang] = prepareTranslator(fixedMlkitLang)
-                } else {
-                    recognizers.add(TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()))
-                    recognizers.add(TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()))
-                    recognizers.add(TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS))
-                }
-
-                statusText.text = "ZIP 압축 해제 중..."
-                val extracted = withContext(Dispatchers.IO) {
-                    extractImagesFromZip(uri)
-                }
-
-                if (extracted.isEmpty()) {
-                    statusText.text = "ZIP 안에 이미지 파일이 없습니다."
-                    pageImageView.setImageBitmap(null)
-                    return@launch
-                }
-
-                for (i in extracted.indices) {
-                    val (_, bytes) = extracted[i]
-                    rawImageCache[i] = bytes
-                    statusText.text = "${langConfig.label} OCR·번역 중 (${i + 1} / ${extracted.size})..."
-
-                    val renderedFile = withContext(Dispatchers.IO) {
-                        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
-                        try {
-                            val blocks = if (!isAuto) {
-                                recognizeAndTranslateWithSingleRecognizer(
-                                    source = raw,
-                                    recognizer = recognizers.first(),
-                                    translator = translators.getValue(fixedMlkitLang)
-                                )
-                            } else {
-                                recognizeAndTranslateAuto(
-                                    source = raw,
-                                    recognizers = recognizers,
-                                    translators = translators
-                                )
-                            }
-                            translatedBlocksCache[i] = blocks
-                            val translatedBmp = renderTranslatedBitmap(raw, blocks, fontScale)
-                            val outFile = File(bookDir, String.format("%04d_ko.jpg", i + 1))
-                            FileOutputStream(outFile).use { fos ->
-                                translatedBmp.compress(Bitmap.CompressFormat.JPEG, 88, fos)
-                            }
-                            if (translatedBmp != raw) translatedBmp.recycle()
-                            outFile
-                        } finally {
-                            raw.recycle()
-                        }
-                    }
-
-                    if (renderedFile != null) {
-                        pageFiles.add(renderedFile)
-                        if (pageFiles.size == 1) {
-                            showPage(0)
-                        }
-                    }
-                }
-
-                if (pageFiles.isEmpty()) {
-                    statusText.text = "이미지 처리에 실패했습니다."
-                } else {
-                    statusText.text = "${langConfig.label} 완료 (${pageFiles.size}장) · 'ZIP저장'으로 내보내기 가능"
-                    showPage(currentIndex)
-                }
+                delay(35_000L)
             } catch (e: Exception) {
-                statusText.text = "번역 오류: ${e.message ?: "처리 실패"}"
-            } finally {
-                recognizers.forEach { it.close() }
-                translators.values.forEach { it.close() }
-                isBusy = false
-                setControlsEnabled(true)
+                e.printStackTrace()
+                return emptyList()
             }
         }
+        return emptyList()
     }
 
-    private suspend fun getOrCreateTranslator(
-        mlkitLang: String,
-        translators: MutableMap<String, Translator>
-    ): Translator {
-        translators[mlkitLang]?.let { return it }
-        val created = prepareTranslator(mlkitLang)
-        translators[mlkitLang] = created
-        return created
+    private class RateLimitException : Exception("429 Rate Limit")
+
+    private fun callGeminiVisionApi(bitmap: Bitmap): List<SpeechBubble> {
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+        val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+
+        val prompt = """
+            너는 전문 만화 식자 및 번역가야.
+            이 만화 페이지 이미지에서 대사가 들어있는 모든 말풍선과 나레이션 박스를 찾아서, 원어(러시아어, 일본어, 영어, 스페인어 등 무엇이든)를 문맥과 캐릭터 말투에 어울리는 아주 자연스러운 구어체 한국어로 번역해 줘.
+            단순 의성어/의태어 배경 효과음은 제외하고 실제 읽어야 할 대사만 추출해.
+            
+            반드시 아래 JSON 배열 형식으로만 응답하고 다른 설명은 절대 붙이지 마.
+            좌표(box_2d)는 이미지 전체 크기를 0~1000으로 정규화한 [ymin, xmin, ymax, xmax] 정수 배열이야.
+            
+            [
+              {"box_2d": [120, 450, 260, 680], "ko": "자연스러운 한국어 번역 대사"}
+            ]
+        """.trimIndent()
+
+        val requestJson = JSONObject().apply {
+            put("contents", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("text", prompt)
+                        })
+                        put(JSONObject().apply {
+                            put("inline_data", JSONObject().apply {
+                                put("mime_type", "image/jpeg")
+                                put("data", base64Image)
+                            })
+                        })
+                    })
+                })
+            })
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.3)
+                put("responseMimeType", "application/json")
+            })
+        }
+
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent?key=$GEMINI_API_KEY"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            connectTimeout = 30_000
+            readTimeout = 60_000
+            doOutput = true
+        }
+
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+            writer.write(requestJson.toString())
+        }
+
+        val responseCode = conn.responseCode
+        if (responseCode == 429) {
+            throw RateLimitException()
+        }
+
+        val responseStream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
+        val responseBody = responseStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+        if (responseCode !in 200..299) {
+            throw Exception("API 오류 ($responseCode): $responseBody")
+        }
+
+        return parseGeminiResponse(responseBody)
     }
 
-    private suspend fun prepareTranslator(sourceLang: String): Translator {
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(sourceLang)
-            .setTargetLanguage(TranslateLanguage.KOREAN)
-            .build()
-        val translator = Translation.getClient(options)
-        val conditions = DownloadConditions.Builder().build()
-        suspendCancellableCoroutine<Unit> { cont ->
-            translator.downloadModelIfNeeded(conditions)
-                .addOnSuccessListener { cont.resume(Unit) }
-                .addOnFailureListener { e -> cont.resumeWithException(e) }
-        }
-        return translator
-    }
+    private fun parseGeminiResponse(responseBody: String): List<SpeechBubble> {
+        val result = mutableListOf<SpeechBubble>()
+        val root = JSONObject(responseBody)
+        val candidates = root.optJSONArray("candidates") ?: return result
+        if (candidates.length() == 0) return result
 
-    private fun createRecognizerForMlkitLang(mlkitLang: String): TextRecognizer {
-        return when (mlkitLang) {
-            TranslateLanguage.JAPANESE ->
-                TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-            TranslateLanguage.CHINESE ->
-                TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-            else ->
-                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        }
-    }
+        val content = candidates.getJSONObject(0).optJSONObject("content") ?: return result
+        val parts = content.optJSONArray("parts") ?: return result
+        if (parts.length() == 0) return result
 
-    private fun inferSourceLangByScript(text: String): String {
-        val hasKana = text.any { it.code in 0x3040..0x30FF }
-        val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
-        val hasSpanishChars = text.any { ch ->
-            ch in setOf('á', 'é', 'í', 'ó', 'ú', 'ü', 'ñ', '¿', '¡', 'Á', 'É', 'Í', 'Ó', 'Ú', 'Ü', 'Ñ')
-        }
-        return when {
-            hasKana -> TranslateLanguage.JAPANESE
-            hasCjk -> TranslateLanguage.CHINESE
-            hasSpanishChars -> TranslateLanguage.SPANISH
-            else -> TranslateLanguage.ENGLISH
-        }
-    }
-
-    private suspend fun recognizeAndTranslateWithSingleRecognizer(
-        source: Bitmap,
-        recognizer: TextRecognizer,
-        translator: Translator
-    ): List<TranslatedBlock> {
-        val inputImage = InputImage.fromBitmap(source, 0)
-        val visionText = suspendCancellableCoroutine { cont ->
-            recognizer.process(inputImage)
-                .addOnSuccessListener { result -> cont.resume(result) }
-                .addOnFailureListener { e -> cont.resumeWithException(e) }
+        var rawText = parts.getJSONObject(0).optString("text", "").trim()
+        if (rawText.startsWith("```")) {
+            rawText = rawText.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
         }
 
-        val blocks = mutableListOf<TranslatedBlock>()
-        for (block in visionText.textBlocks) {
-            val rawText = block.text.trim()
-            val rect: Rect? = block.boundingBox
-            if (rawText.isEmpty() || rect == null || rect.width() <= 0 || rect.height() <= 0) {
-                continue
-            }
-
-            val translatedText = try {
-                suspendCancellableCoroutine<String> { cont ->
-                    translator.translate(rawText)
-                        .addOnSuccessListener { out -> cont.resume(out) }
-                        .addOnFailureListener { _ -> cont.resume(rawText) }
-                }
-            } catch (_: Exception) {
-                rawText
-            }
-
-            blocks.add(TranslatedBlock(rect = Rect(rect), text = translatedText.trim()))
-        }
-        return blocks
-    }
-
-    private suspend fun recognizeAndTranslateAuto(
-        source: Bitmap,
-        recognizers: List<TextRecognizer>,
-        translators: MutableMap<String, Translator>
-    ): List<TranslatedBlock> {
-        val inputImage = InputImage.fromBitmap(source, 0)
-        val allBlocks = mutableListOf<Pair<Rect, String>>()
-
-        for (recognizer in recognizers) {
-            val visionText = suspendCancellableCoroutine { cont ->
-                recognizer.process(inputImage)
-                    .addOnSuccessListener { result -> cont.resume(result) }
-                    .addOnFailureListener { e -> cont.resumeWithException(e) }
-            }
-            for (block in visionText.textBlocks) {
-                val rawText = block.text.trim()
-                val rect = block.boundingBox
-                if (rawText.isNotEmpty() && rect != null && rect.width() > 0 && rect.height() > 0) {
-                    allBlocks.add(Rect(rect) to rawText)
-                }
-            }
-        }
-
-        val dedupedBlocks = mutableListOf<Pair<Rect, String>>()
-        for (candidate in allBlocks) {
-            val isDuplicate = dedupedBlocks.any { existing ->
-                val inter = Rect()
-                if (!inter.setIntersect(existing.first, candidate.first)) return@any false
-                val interArea = inter.width().toFloat() * inter.height().toFloat()
-                val minArea = minOf(
-                    existing.first.width().toFloat() * existing.first.height().toFloat(),
-                    candidate.first.width().toFloat() * candidate.first.height().toFloat()
-                ).coerceAtLeast(1f)
-                (interArea / minArea) > 0.6f
-            }
-            if (!isDuplicate) {
-                dedupedBlocks.add(candidate)
-            }
-        }
-
-        val resultBlocks = mutableListOf<TranslatedBlock>()
-        for ((rect, rawText) in dedupedBlocks) {
-            val targetSourceLang = inferSourceLangByScript(rawText)
-            val translator = getOrCreateTranslator(targetSourceLang, translators)
-
-            val translatedText = try {
-                suspendCancellableCoroutine<String> { cont ->
-                    translator.translate(rawText)
-                        .addOnSuccessListener { out -> cont.resume(out) }
-                        .addOnFailureListener { _ -> cont.resume(rawText) }
-                }
-            } catch (_: Exception) {
-                rawText
-            }
-
-            resultBlocks.add(TranslatedBlock(rect = rect, text = translatedText.trim()))
-        }
-        return resultBlocks
-    }
-
-    private fun renderTranslatedBitmap(
-        source: Bitmap,
-        blocks: List<TranslatedBlock>,
-        scale: Float
-    ): Bitmap {
-        val mutable = source.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(mutable)
-        val boxPaint = Paint().apply {
-            color = Color.argb(235, 255, 255, 255)
-            style = Paint.Style.FILL
-        }
-        val borderPaint = Paint().apply {
-            color = Color.argb(120, 40, 40, 40)
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-        }
-        val textPaint = Paint().apply {
-            color = Color.BLACK
-            isAntiAlias = true
-        }
-
-        for (item in blocks) {
-            val rect = item.rect
-            if (item.text.isEmpty() || rect.width() <= 0 || rect.height() <= 0) continue
-            canvas.drawRect(rect, boxPaint)
-            canvas.drawRect(rect, borderPaint)
-            drawTextInRect(canvas, item.text, rect, textPaint, scale)
-        }
-        return mutable
-    }
-
-    private fun drawTextInRect(
-        canvas: Canvas,
-        text: String,
-        rect: Rect,
-        paint: Paint,
-        scale: Float
-    ) {
-        val pad = 4f
-        val maxWidth = (rect.width() - pad * 2).coerceAtLeast(16f)
-        val maxHeight = (rect.height() - pad * 2).coerceAtLeast(16f)
-
-        val baseSize = (rect.height() * 0.45f).coerceIn(14f, 42f)
-        var fontSize = (baseSize * scale).coerceIn(10f, 96f)
-        val minSize = (10f * scale).coerceAtLeast(8f)
-
-        var lines: List<String> = wrapLines(text, maxWidth, paint.apply { textSize = fontSize })
-        while (fontSize > minSize) {
-            paint.textSize = fontSize
-            lines = wrapLines(text, maxWidth, paint)
-            val lineHeight = paint.fontSpacing
-            if (lines.size * lineHeight <= maxHeight) {
-                break
-            }
-            fontSize = (fontSize - 2f).coerceAtLeast(minSize)
-        }
-
-        paint.textSize = fontSize
-        val lineHeight = paint.fontSpacing
-        var y = rect.top + pad + paint.textSize
-        for (line in lines) {
-            if (y > rect.bottom - pad) break
-            canvas.drawText(line, rect.left + pad, y, paint)
-            y += lineHeight
-        }
-    }
-
-    private fun wrapLines(text: String, maxWidth: Float, paint: Paint): List<String> {
-        val result = mutableListOf<String>()
-        for (paragraph in text.split('\n')) {
-            if (paragraph.isEmpty()) continue
-            var sb = StringBuilder()
-            for (ch in paragraph) {
-                val candidate = sb.toString() + ch
-                if (paint.measureText(candidate) <= maxWidth || sb.isEmpty()) {
-                    sb.append(ch)
-                } else {
-                    result.add(sb.toString())
-                    sb = StringBuilder().append(ch)
-                }
-            }
-            if (sb.isNotEmpty()) {
-                result.add(sb.toString())
+        val jsonArray = JSONArray(rawText)
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            val box = obj.optJSONArray("box_2d") ?: continue
+            val koText = obj.optString("ko", "").trim()
+            if (box.length() == 4 && koText.isNotEmpty()) {
+                result.add(
+                    SpeechBubble(
+                        ymin = box.getInt(0).coerceIn(0, 1000),
+                        xmin = box.getInt(1).coerceIn(0, 1000),
+                        ymax = box.getInt(2).coerceIn(0, 1000),
+                        xmax = box.getInt(3).coerceIn(0, 1000),
+                        translatedText = koText
+                    )
+                )
             }
         }
         return result
     }
 
-    private fun extractImagesFromZip(uri: Uri): List<Pair<String, ByteArray>> {
-        val extracted = mutableListOf<Pair<String, ByteArray>>()
-        contentResolver.openInputStream(uri)?.use { inputStream ->
-            ZipInputStream(inputStream).use { zip ->
-                var entry = zip.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && isImageFile(entry.name)) {
-                        val out = ByteArrayOutputStream()
-                        val buf = ByteArray(8192)
-                        var len = zip.read(buf)
-                        while (len > 0) {
-                            out.write(buf, 0, len)
-                            len = zip.read(buf)
+    private fun renderBubblesOnBitmap(
+        source: Bitmap,
+        bubbles: List<SpeechBubble>,
+        scale: Float
+    ): Bitmap {
+        val outBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+        if (bubbles.isEmpty()) return outBitmap
+
+        val canvas = Canvas(outBitmap)
+        val w = outBitmap.width.toFloat()
+        val h = outBitmap.height.toFloat()
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CCCCCC")
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+
+        for (b in bubbles) {
+            val left = (b.xmin / 1000f) * w
+            val top = (b.ymin / 1000f) * h
+            val right = (b.xmax / 1000f) * w
+            val bottom = (b.ymax / 1000f) * h
+
+            val boxWidth = max(40f, right - left)
+            val boxHeight = max(30f, bottom - top)
+
+            val rect = RectF(left, top, left + boxWidth, top + boxHeight)
+            canvas.drawRoundRect(rect, 14f, 14f, bgPaint)
+            canvas.drawRoundRect(rect, 14f, 14f, borderPaint)
+
+            val padding = 8f
+            val innerWidth = max(20, (boxWidth - padding * 2).toInt())
+            val innerHeight = max(20, (boxHeight - padding * 2).toInt())
+
+            var textSizePx = max(16f, min(boxWidth / 7f, boxHeight / 3.5f)) * scale
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.BLACK
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textSize = textSizePx
+            }
+
+            var staticLayout = buildStaticLayout(b.translatedText, textPaint, innerWidth)
+            while (staticLayout.height > innerHeight && textSizePx > 12f) {
+                textSizePx -= 2f
+                textPaint.textSize = textSizePx
+                staticLayout = buildStaticLayout(b.translatedText, textPaint, innerWidth)
+            }
+
+            canvas.save()
+            val offsetY = top + padding + max(0f, (innerHeight - staticLayout.height) / 2f)
+            canvas.translate(left + padding, offsetY)
+            staticLayout.draw(canvas)
+            canvas.restore()
+        }
+
+        return outBitmap
+    }
+
+    private fun buildStaticLayout(text: String, paint: TextPaint, width: Int): StaticLayout {
+        return StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setLineSpacing(0f, 1.05f)
+            .setIncludePad(false)
+            .build()
+    }
+
+    private fun reRenderAllPages() {
+        tvStatus.text = "글씨 배율 적용 중... (${String.format("%.2f", fontScale)}x)"
+        lifecycleScope.launch(Dispatchers.Default) {
+            for (i in pageList.indices) {
+                val item = pageList[i]
+                if (item.bubbles.isNotEmpty()) {
+                    item.renderedBitmap = renderBubblesOnBitmap(item.originalBitmap, item.bubbles, fontScale)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                adapter.notifyDataSetChanged()
+                tvStatus.text = "글씨 ${String.format("%.2f", fontScale)}x 적용 완료"
+            }
+        }
+    }
+
+    private fun saveTranslatedZip() {
+        if (pageList.isEmpty()) return
+        tvStatus.text = "ZIP 파일 저장 중..."
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, currentZipName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                }
+
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw Exception("저장 경로 생성 실패")
+
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    ZipOutputStream(out).use { zos ->
+                        for (item in pageList) {
+                            val bmpToSave = item.renderedBitmap ?: item.originalBitmap
+                            val cleanName = item.fileName.substringAfterLast("/").substringBeforeLast(".") + ".jpg"
+                            zos.putNextEntry(ZipEntry(cleanName))
+                            bmpToSave.compress(Bitmap.CompressFormat.JPEG, 92, zos)
+                            zos.closeEntry()
                         }
-                        extracted.add(entry.name to out.toByteArray())
                     }
-                    zip.closeEntry()
-                    entry = zip.nextEntry
+                }
+
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "저장 완료: Download/$currentZipName"
+                    Toast.makeText(this@MainActivity, "Download 폴더에 저장되었습니다!", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    tvStatus.text = "저장 오류: ${e.localizedMessage}"
                 }
             }
         }
-        return extracted.sortedBy { it.first.lowercase() }
     }
 
-    private fun showPage(index: Int, keepZoom: Boolean = false) {
-        if (pageFiles.isEmpty()) return
-        currentIndex = index.coerceIn(0, pageFiles.lastIndex)
-        currentBitmap?.recycle()
-        currentBitmap = BitmapFactory.decodeFile(pageFiles[currentIndex].absolutePath)
-        pageImageView.setImageBitmap(currentBitmap)
-        if (!keepZoom) {
-            pageImageView.post { resetZoomAndFit() }
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        var inSampleSize = 1
+        while (opts.outWidth / inSampleSize > maxDim || opts.outHeight / inSampleSize > maxDim) {
+            inSampleSize *= 2
         }
-        val langLabel = supportedLangs[langSpinner.selectedItemPosition].label
-        statusText.text = "$langLabel · ${currentIndex + 1}/${pageFiles.size}p · 글씨 ${String.format("%.2f", fontScale)}x"
+        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
     }
 
-    private fun resolveZipName(uri: Uri): String {
-        var displayName: String? = null
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        displayName = cursor.getString(idx)
-                    }
-                }
+    private fun naturalSortKey(str: String): String {
+        return str.replace(Regex("\\d+")) { it.value.padStart(8, '0') }
+    }
+
+    inner class PageAdapter(private val items: List<PageItem>) :
+        RecyclerView.Adapter<PageAdapter.PageViewHolder>() {
+
+        inner class PageViewHolder(val imageView: ImageView) : RecyclerView.ViewHolder(imageView)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
+            val iv = ImageView(parent.context).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(0, 0, 0, 12)
             }
+            return PageViewHolder(iv)
+        }
 
-        val rawName = displayName
-            ?: Uri.decode(uri.lastPathSegment ?: "comic_zip")
-        return rawName.substringAfterLast('/')
-            .substringBeforeLast('.')
-            .replace(Regex("[^a-zA-Z0-9가-힣_-]"), "_")
-            .ifBlank { "comic_zip" }
-    }
+        override fun onBindViewHolder(holder: PageViewHolder, position: Int) {
+            val item = items[position]
+            holder.imageView.setImageBitmap(item.renderedBitmap ?: item.originalBitmap)
+        }
 
-    private fun isImageFile(name: String): Boolean {
-        val lower = name.lowercase()
-        return !lower.contains("__macosx") &&
-            (lower.endsWith(".jpg") ||
-                lower.endsWith(".jpeg") ||
-                lower.endsWith(".png") ||
-                lower.endsWith(".webp"))
-    }
-
-    override fun onDestroy() {
-        currentBitmap?.recycle()
-        ioExecutor.shutdown()
-        super.onDestroy()
+        override fun getItemCount(): Int = items.size
     }
 }
