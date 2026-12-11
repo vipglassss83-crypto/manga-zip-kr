@@ -44,7 +44,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "manga_zip_kr_prefs"
         private const val KEY_GEMINI_API = "gemini_api_key"
-        private const val MODEL_NAME = "gemini-2.5-flash"
+        private const val MODEL_NAME = "gemini-3.5-flash-lite"
         private const val REQUEST_DELAY_MS = 6500L
     }
 
@@ -185,7 +185,7 @@ class MainActivity : AppCompatActivity() {
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayout.LayoutParams(
+            layoutParams = LinearLayoutManager.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
