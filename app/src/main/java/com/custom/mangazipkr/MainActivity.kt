@@ -1,6 +1,7 @@
 package com.custom.mangazipkr
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.*
@@ -46,8 +47,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_GEMINI_API = "gemini_api_key"
         private val MODEL_CANDIDATES = listOf(
             "gemini-3.5-flash-lite",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash"
+            "gemini-3.8-flash"
         )
         private const val REQUEST_DELAY_MS = 6500L
     }
@@ -330,23 +330,23 @@ class MainActivity : AppCompatActivity() {
 
         for (model in MODEL_CANDIDATES) {
             var attempt = 0
-            while (attempt < 2) {
+            while (attempt < 3) {
                 try {
                     return callGeminiVisionApi(bitmap, model)
                 } catch (e: RateLimitException) {
                     attempt++
                     errors.add("$model(429)")
                     withContext(Dispatchers.Main) {
-                        tvStatus.text = "$model 한도 대기(15초) 후 재시도 ${attempt}/2..."
+                        tvStatus.text = "$model 한도 대기(15초) 후 재시도 ${attempt}/3..."
                     }
                     delay(15_000L)
                 } catch (e: TemporaryServerException) {
                     attempt++
                     errors.add("$model(503)")
                     withContext(Dispatchers.Main) {
-                        tvStatus.text = "$model 혼잡(503), ${attempt * 4}초 후 재시도..."
+                        tvStatus.text = "$model 혼잡(503), ${attempt * 5}초 후 재시도 (${attempt}/3)..."
                     }
-                    delay(attempt * 4_000L)
+                    delay(attempt * 5_000L)
                 } catch (e: Exception) {
                     e.printStackTrace()
                     errors.add("$model: ${e.localizedMessage ?: e.javaClass.simpleName}")
@@ -635,24 +635,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun findExistingDownloadUri(displayName: String): Uri? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(MediaStore.Downloads._ID)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf(displayName, "%${Environment.DIRECTORY_DOWNLOADS}%")
+            contentResolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID))
+                    return ContentUris.withAppendedId(collection, id)
+                }
+            }
+        }
+        return null
+    }
+
     private fun saveTranslatedZip() {
         if (pageList.isEmpty()) return
         tvStatus.text = "ZIP 파일 저장 중..."
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, currentZipName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                val existingUri = findExistingDownloadUri(currentZipName)
+                val targetUri: Uri
+                var isOverwrite = false
+
+                if (existingUri != null) {
+                    targetUri = existingUri
+                    isOverwrite = true
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        val pendingValues = ContentValues().apply {
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        contentResolver.update(targetUri, pendingValues, null, null)
                     }
+                } else {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, currentZipName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                    }
+                    targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("저장 경로 생성 실패")
                 }
 
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw Exception("저장 경로 생성 실패")
-
-                contentResolver.openOutputStream(uri)?.use { out ->
+                contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
                     ZipOutputStream(out).use { zos ->
                         for (item in pageList) {
                             val bmpToSave = item.renderedBitmap ?: item.originalBitmap
@@ -662,11 +693,19 @@ class MainActivity : AppCompatActivity() {
                             zos.closeEntry()
                         }
                     }
+                } ?: throw Exception("출력 스트림 열기 실패")
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    contentResolver.update(targetUri, doneValues, null, null)
                 }
 
+                val modeText = if (isOverwrite) "덮어쓰기 완료" else "저장 완료"
                 withContext(Dispatchers.Main) {
-                    tvStatus.text = "저장 완료: Download/$currentZipName"
-                    Toast.makeText(this@MainActivity, "Download 폴더에 저장되었습니다!", Toast.LENGTH_SHORT).show()
+                    tvStatus.text = "$modeText: Download/$currentZipName"
+                    Toast.makeText(this@MainActivity, "$modeText ($currentZipName)", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
