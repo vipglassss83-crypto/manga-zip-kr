@@ -175,8 +175,8 @@ class MainActivity : AppCompatActivity() {
 
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
-            layoutParams = LinearLayoutManager.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
@@ -434,7 +434,6 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
-    // 말풍선 배경색을 샘플링해 원문 글자만 지우고 그 자리에 한국어 대사만 식자
     private fun renderBubblesOnBitmap(
         source: Bitmap,
         bubbles: List<SpeechBubble>,
@@ -456,7 +455,6 @@ class MainActivity : AppCompatActivity() {
             val boxWidth = max(40f, (right - left).toFloat())
             val boxHeight = max(30f, (bottom - top).toFloat())
 
-            // 말풍선 가장자리 픽셀 중 가장 밝은 색(말풍선 속 배경색)을 추정해서 원문 글자만 지움
             val bgColor = sampleBubbleBackgroundColor(source, left, top, right, bottom)
             val isDarkBg = Color.luminance(bgColor) < 0.45f
             val textColor = if (isDarkBg) Color.WHITE else Color.BLACK
