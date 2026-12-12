@@ -27,12 +27,15 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -42,7 +45,6 @@ import kotlin.math.min
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val REQUEST_DELAY_MS = 6500L
         private val CANDIDATE_MODELS = listOf(
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash"
@@ -84,7 +86,7 @@ class MainActivity : AppCompatActivity() {
     private var currentSourceUri: Uri? = null
     private var translateJob: Job? = null
     private var fontScaleMultiplier = 1.0f
-    private var currentKeyIndex = 0
+    private val keyCursor = AtomicInteger(0)
     private val recentErrorLogs = ArrayDeque<String>()
 
     private val openZipLauncher = registerForActivityResult(
@@ -222,6 +224,7 @@ class MainActivity : AppCompatActivity() {
         btnApiKey.text = if (count > 0) "API키($count)" else "API키"
     }
 
+    @Synchronized
     private fun logErrorDetail(msg: String) {
         if (recentErrorLogs.size >= 15) {
             recentErrorLogs.removeFirst()
@@ -253,14 +256,14 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Gemini API 키 설정 (다중 키 지원)")
-            .setMessage("여러 개 입력 시 429 한도 초과가 나면 자동으로 다음 키로 전환됩니다.")
+            .setMessage("여러 개 입력 시 등록된 키 개수만큼 동시에 병렬 번역하여 속도가 빨라집니다.")
             .setView(input)
             .setPositiveButton("저장") { _, _ ->
                 getSharedPreferences("manga_prefs", Context.MODE_PRIVATE)
                     .edit()
                     .putString("gemini_api_key", input.text.toString().trim())
                     .apply()
-                currentKeyIndex = 0
+                keyCursor.set(0)
                 updateApiKeyButtonText()
                 val count = getApiKeys().size
                 Toast.makeText(this, "API 키 ${count}개가 저장되었습니다.", Toast.LENGTH_SHORT).show()
@@ -318,7 +321,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     pages.addAll(extracted)
                     adapter.notifyDataSetChanged()
-                    startSequentialTranslation()
+                    startParallelTranslation()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -329,37 +332,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startSequentialTranslation() {
+    private fun startParallelTranslation() {
         translateJob = lifecycleScope.launch(Dispatchers.Main) {
             val total = pages.size
-            for (i in 0 until total) {
-                val page = pages[i]
-                page.isTranslating = true
-                page.errorMsg = null
-                adapter.notifyItemChanged(i)
-                val keyCount = getApiKeys().size
-                val activeKeyNum = (currentKeyIndex % max(1, keyCount)) + 1
-                statusText.text = "AI 번역 중 (${i + 1} / $total) [키#$activeKeyNum/$keyCount] - ${page.fileName.substringAfterLast('/')}"
-                progressBar.progress = ((i * 100) / total)
-
-                if (i > 0) {
-                    delay(REQUEST_DELAY_MS)
-                }
-
-                val result = withContext(Dispatchers.IO) {
-                    translateAndRenderPage(page)
-                }
-
-                page.isTranslating = false
-                if (result.bitmap != null) {
-                    page.bubbles = result.bubbles
-                    page.renderedBitmap = result.bitmap
-                    page.isTranslated = true
-                } else {
-                    page.errorMsg = result.error ?: "번역 실패"
-                }
-                adapter.notifyItemChanged(i)
+            val apiKeys = getApiKeys()
+            val keyCount = max(1, apiKeys.size)
+            // 등록된 키 개수만큼(최대 4장) 동시에 병렬 번역
+            val concurrency = min(4, keyCount)
+            val semaphore = Semaphore(concurrency)
+            val completedCount = AtomicInteger(0)
+            // 키가 많을수록 요청 간격을 짧게 조절 (1개: 4초, 2개: 1.5초, 3개 이상: 0.6초)
+            val staggerDelayMs = when {
+                keyCount >= 3 -> 600L
+                keyCount == 2 -> 1500L
+                else -> 4000L
             }
+
+            statusText.text = "고속 병렬 번역 시작 (동시 ${concurrency}장 처리 / 총 $total 페이지)"
+
+            val jobs = (0 until total).map { i ->
+                launch {
+                    semaphore.withPermit {
+                        if (i > 0) {
+                            delay(staggerDelayMs)
+                        }
+                        val page = pages[i]
+                        page.isTranslating = true
+                        page.errorMsg = null
+                        adapter.notifyItemChanged(i)
+
+                        val startKeyIdx = Math.floorMod(keyCursor.getAndIncrement(), keyCount)
+                        val result = withContext(Dispatchers.IO) {
+                            translateAndRenderPage(page, startKeyIdx)
+                        }
+
+                        page.isTranslating = false
+                        if (result.bitmap != null) {
+                            page.bubbles = result.bubbles
+                            page.renderedBitmap = result.bitmap
+                            page.isTranslated = true
+                        } else {
+                            page.errorMsg = result.error ?: "번역 실패"
+                        }
+                        adapter.notifyItemChanged(i)
+
+                        val done = completedCount.incrementAndGet()
+                        progressBar.progress = ((done * 100) / total)
+                        statusText.text = "고속 병렬 번역 중 ($done / $total 완료, 동시 ${concurrency}장)"
+                    }
+                }
+            }
+
+            jobs.joinAll()
 
             progressBar.progress = 100
             progressBar.visibility = View.GONE
@@ -373,21 +397,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun translateAndRenderPage(page: MangaPage): PageTranslationResult {
+    private fun translateAndRenderPage(page: MangaPage, preferredKeyIdx: Int): PageTranslationResult {
         val apiKeys = getApiKeys()
         if (apiKeys.isEmpty()) return PageTranslationResult(null, emptyList(), "API 키 없음")
 
-        val resizedForApi = decodeSampledBitmap(page.rawBytes, 1400)
+        // 업로드 속도 향상을 위해 AI 분석용 이미지를 1150px로 최적화
+        val resizedForApi = decodeSampledBitmap(page.rawBytes, 1150)
             ?: return PageTranslationResult(null, emptyList(), "이미지 디코딩 실패")
 
         val baos = ByteArrayOutputStream()
-        resizedForApi.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+        resizedForApi.compress(Bitmap.CompressFormat.JPEG, 82, baos)
         val base64Image = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
         resizedForApi.recycle()
 
         val prompt = """
             You are a professional manga typesetter and Korean translator.
-            Detect all speech bubbles, narration boxes, and dialogue text in this comic page.
+            Detect all speech bubbles, narration boxes, and dialogue text in this Japanese/Chinese comic page.
             Translate each text naturally into Korean matching the character's tone and context.
             Return ONLY a valid JSON array with no markdown fences or extra text.
             Each object must have:
@@ -421,15 +446,12 @@ class MainActivity : AppCompatActivity() {
 
         for (round in 1..2) {
             if (round == 2) {
-                runOnUiThread {
-                    statusText.text = "모든 키 429 한도 도달 → 15초 대기 후 재순회..."
-                }
-                Thread.sleep(15_000L)
+                Thread.sleep(10_000L)
             }
 
             val keysToTry = apiKeys.size
             for (kOffset in 0 until keysToTry) {
-                val keyIdx = (currentKeyIndex + kOffset) % apiKeys.size
+                val keyIdx = (preferredKeyIdx + kOffset) % apiKeys.size
                 val apiKey = apiKeys[keyIdx]
                 val keyLabel = "키#${keyIdx + 1}"
                 var keyExhaustedBy429 = false
@@ -444,8 +466,8 @@ class MainActivity : AppCompatActivity() {
                             val conn = (url.openConnection() as HttpURLConnection).apply {
                                 requestMethod = "POST"
                                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                                connectTimeout = 30000
-                                readTimeout = 60000
+                                connectTimeout = 25000
+                                readTimeout = 50000
                                 doOutput = true
                             }
 
@@ -455,7 +477,6 @@ class MainActivity : AppCompatActivity() {
 
                             val code = conn.responseCode
                             if (code == 200) {
-                                currentKeyIndex = keyIdx
                                 val responseStr = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
                                 conn.disconnect()
                                 val bubbles = parseBubblesFromGeminiResponse(responseStr)
@@ -471,17 +492,10 @@ class MainActivity : AppCompatActivity() {
                                 when (code) {
                                     429 -> {
                                         keyExhaustedBy429 = true
-                                        currentKeyIndex = (keyIdx + 1) % apiKeys.size
-                                        runOnUiThread {
-                                            statusText.text = "$keyLabel 한도 초과(429) → 다음 키로 자동 전환..."
-                                        }
                                         break
                                     }
                                     503, 500 -> {
-                                        runOnUiThread {
-                                            statusText.text = "$keyLabel 서버 혼잡($code) → 재시도 중..."
-                                        }
-                                        Thread.sleep(attempt * 3_000L)
+                                        Thread.sleep(attempt * 2_000L)
                                     }
                                     else -> {
                                         break
@@ -491,7 +505,7 @@ class MainActivity : AppCompatActivity() {
                         } catch (e: Exception) {
                             lastError = "$keyLabel/${e.javaClass.simpleName}: ${e.message}"
                             logErrorDetail(lastError)
-                            Thread.sleep(2_000L)
+                            Thread.sleep(1_500L)
                         }
                     }
                 }
